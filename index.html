@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Semester Exam & Spaced Repetition Tracker</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header>
+    <h1>Semester Exam Tracker</h1>
+    <p>Track exam countdowns and review topics using spaced repetition.</p>
+  </header>
+
+  <main>
+    <!-- Spaced Repetition Queue -->
+    <section class="card due-section">
+      <h2>Due Today (<span id="due-count">0</span>)</h2>
+      <ul id="due-list"></ul>
+    </section>
+
+    <!-- Add Subject Form -->
+    <section class="card">
+      <h2>Add Exam Subject</h2>
+      <form id="subject-form">
+        <input type="text" id="subject-name" placeholder="e.g., Algorithms & Data Structures" required />
+        <input type="date" id="exam-date" required />
+        <button type="submit">Add Subject</button>
+      </form>
+    </section>
+
+    <!-- Subjects & Topics Grid -->
+    <section id="subjects-container" class="subjects-grid"></section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
