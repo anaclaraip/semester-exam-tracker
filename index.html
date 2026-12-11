@@ -3,10 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Semester Exams Study Tracker</title>
+  <title>Realm</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@600;700&family=Nunito:wght@400;700;800&display=swap" />
+  <!-- Nunito Sans: interface text. Fredoka: heading fallback until the licensed Jayagiri Sans files are added (see fonts/README.md). -->
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Nunito+Sans:wght@400;600;700;800&family=Fredoka:wght@600;700&display=swap" />
   <link rel="stylesheet" href="style.css" />
   <link rel="icon" type="image/png" href="realmFavicon.png" />
 </head>
@@ -15,31 +16,28 @@
     <img class="logo" src="realmLogo.png" alt="realm: study, smart." width="900" height="598" />
     <div>
       <h1>Semester Exams Tracker</h1>
-      <p>Track exam countdowns and review topics using spaced repetition.</p>
+      <p>Upload your course, get a day-by-day plan, and remember it all with spaced repetition.</p>
     </div>
   </header>
 
-  <main>
-    <!-- Spaced Repetition Queue -->
-    <section class="card due-section">
-      <h2>Due Today (<span id="due-count">0</span>)</h2>
-      <ul id="due-list"></ul>
-    </section>
+  <nav class="tabs" aria-label="Sections">
+    <a href="#today" data-view="today">Today</a>
+    <a href="#calendar" data-view="calendar">Calendar</a>
+    <a href="#subjects" data-view="subjects">Subjects</a>
+    <a href="#materials" data-view="materials">Materials</a>
+    <a href="#settings" data-view="settings">Settings</a>
+  </nav>
 
-    <!-- Add Subject Form -->
-    <section class="card">
-      <h2>Add Exam Subject</h2>
-      <form id="subject-form">
-        <input type="text" id="subject-name" placeholder="e.g., Algorithms & Data Structures" required />
-        <input type="date" id="exam-date" required />
-        <button type="submit">Add Subject</button>
-      </form>
-    </section>
+  <main id="view" tabindex="-1"></main>
 
-    <!-- Subjects & Topics Grid -->
-    <section id="subjects-container" class="subjects-grid"></section>
-  </main>
+  <dialog id="session" class="session" aria-labelledby="session-title"></dialog>
+  <dialog id="form-dialog" class="session form-dialog" aria-labelledby="form-title"></dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
+  <script src="store.js"></script>
+  <script src="srs.js"></script>
+  <script src="planner.js"></script>
+  <script src="materials.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
