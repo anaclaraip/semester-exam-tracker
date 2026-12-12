@@ -764,7 +764,7 @@ html.intro-active .app {
 }
 html.intro-active .footer { display: none; }
 
-.intro-track { height: 420vh; height: 420lvh; }
+.intro-track { height: 320vh; height: 320lvh; }
 .intro-stage {
   position: fixed;
   inset: 0;

@@ -183,7 +183,7 @@
   }
 
   function play() {
-    auto = { from: current, start: performance.now(), dur: reduced ? 600 : 2600 };
+    auto = { from: current, start: performance.now(), dur: reduced ? 600 : 2000 };
     kick();
   }
 
@@ -194,6 +194,7 @@
     window.removeEventListener("scroll", onScroll);
     window.removeEventListener("resize", onResize);
     window.removeEventListener("keydown", onKey);
+    window.removeEventListener("wheel", onWheel);
     try {
       sessionStorage.setItem("realm.entered", "1");
     } catch (e) {}
@@ -221,10 +222,25 @@
     auto = null;
   };
 
+  // Mouse wheel is inverted during the intro: rolling it up moves into Realm.
+  // Touch and keyboard scrolling keep their normal direction.
+  function onWheel(e) {
+    cancelAuto();
+    if (e.ctrlKey) return; // pinch / browser zoom
+    e.preventDefault();
+    const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? window.innerHeight : 1;
+    window.scrollBy(0, -e.deltaY * unit);
+  }
+
+  if (window.matchMedia("(pointer: fine)").matches) {
+    const label = hint.querySelector("span");
+    if (label) label.textContent = "Scroll up to enter";
+  }
+
   window.addEventListener("scroll", onScroll, { passive: true });
   window.addEventListener("resize", onResize);
   window.addEventListener("keydown", onKey);
-  window.addEventListener("wheel", cancelAuto, { passive: true });
+  window.addEventListener("wheel", onWheel, { passive: false });
   window.addEventListener("touchstart", cancelAuto, { passive: true });
   enterBtn.addEventListener("click", play);
 
