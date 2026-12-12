@@ -183,7 +183,7 @@
   }
 
   function play() {
-    auto = { from: current, start: performance.now(), dur: reduced ? 600 : 2000 };
+    auto = { from: current, start: performance.now(), dur: reduced ? 600 : 1500 };
     kick();
   }
 
