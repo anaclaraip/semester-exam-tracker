@@ -2,33 +2,83 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Realm</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#f4f2eb" />
+  <title>realm</title>
+  <script>
+    /* Decide before first paint whether to play the intro, so nothing flashes.
+       Skipped when turned off in Settings, after entering once in this tab,
+       or when opening a direct link to a section. ?intro forces it. */
+    (function () {
+      var play = true;
+      try {
+        var saved = JSON.parse(localStorage.getItem("realmState") || "{}");
+        if (saved.settings && saved.settings.playIntro === false) play = false;
+        if (sessionStorage.getItem("realm.entered")) play = false;
+      } catch (e) {}
+      if (/[?&]intro\b/.test(location.search)) play = true;
+      else if (location.hash.length > 1) play = false;
+      if (play) document.documentElement.classList.add("intro-active");
+      if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+    })();
+  </script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <!-- Nunito Sans: interface text. Fredoka: heading fallback until the licensed Jayagiri Sans files are added (see fonts/README.md). -->
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Nunito+Sans:wght@400;600;700;800&family=Fredoka:wght@600;700&display=swap" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@300;400;500&family=Nunito+Sans:wght@400;600;700&display=swap" />
+  <link rel="preload" as="image" href="assets/intro/realm-brain.webp" />
   <link rel="stylesheet" href="style.css" />
   <link rel="icon" type="image/png" href="realmFavicon.png" />
 </head>
 <body>
-  <header>
-    <img class="logo" src="realmLogo.png" alt="realm: study, smart." width="900" height="598" />
-    <div>
-      <h1>Semester Exams Tracker</h1>
-      <p>Upload your course, get a day-by-day plan, and remember it all with spaced repetition.</p>
+  <!-- Scroll-driven intro: the brain lights up, the camera moves into it, light bursts and dissolves into the dashboard. -->
+  <section class="intro" id="intro" aria-label="Welcome to Realm">
+    <div class="intro-track" id="intro-track"></div>
+    <div class="intro-stage" id="intro-stage" aria-hidden="true">
+      <div class="intro-ambient" id="intro-ambient"></div>
+      <div class="intro-scene" id="intro-scene">
+        <img class="intro-layer intro-halo" id="intro-halo" src="assets/intro/realm-brain-halo.webp" alt="" />
+        <img class="intro-layer intro-halo intro-pulse" src="assets/intro/realm-brain-halo.webp" alt="" />
+        <img class="intro-layer intro-brain" id="intro-brain" src="assets/intro/realm-brain.webp" alt="" />
+        <div class="intro-layer intro-lit intro-lit-a" id="intro-lit-a"></div>
+        <div class="intro-layer intro-lit intro-lit-b" id="intro-lit-b"></div>
+        <div class="intro-layer intro-lit intro-lit-c" id="intro-lit-c"></div>
+        <img class="intro-layer intro-wordmark" id="intro-wordmark" src="assets/intro/realm-wordmark.webp" alt="" />
+      </div>
+      <div class="intro-burst" id="intro-burst"></div>
+      <div class="intro-ring" id="intro-ring"></div>
+      <div class="intro-particles" id="intro-particles"></div>
     </div>
-  </header>
+    <div class="intro-flash" id="intro-flash" aria-hidden="true"></div>
+    <div class="intro-ui" id="intro-ui">
+      <p class="intro-hint"><span>Scroll to enter</span><i aria-hidden="true"></i></p>
+      <button class="intro-enter" id="intro-enter" type="button">Enter Realm</button>
+    </div>
+  </section>
 
-  <nav class="tabs" aria-label="Sections">
-    <a href="#today" data-view="today">Today</a>
-    <a href="#calendar" data-view="calendar">Calendar</a>
-    <a href="#subjects" data-view="subjects">Subjects</a>
-    <a href="#materials" data-view="materials">Materials</a>
-    <a href="#settings" data-view="settings">Settings</a>
-  </nav>
+  <div class="app" id="app">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="#today" aria-label="Realm, semester exams tracker: go to Today">
+          <img src="realmLogo.png" alt="" width="900" height="598" />
+          <span class="brand-sub">Semester exams tracker</span>
+        </a>
+        <nav class="tabs" aria-label="Sections">
+          <a href="#today" data-view="today">Today</a>
+          <a href="#calendar" data-view="calendar">Calendar</a>
+          <a href="#subjects" data-view="subjects">Subjects</a>
+          <a href="#materials" data-view="materials">Materials</a>
+          <a href="#settings" data-view="settings">Settings</a>
+        </nav>
+      </div>
+    </header>
 
-  <main id="view" tabindex="-1"></main>
+    <main id="view" tabindex="-1"></main>
+
+    <footer class="footer">
+      <span>Realm. Study, smart.</span>
+      <button class="btn-text" type="button" data-action="replay-intro">Replay intro</button>
+    </footer>
+  </div>
 
   <dialog id="session" class="session" aria-labelledby="session-title"></dialog>
   <dialog id="form-dialog" class="session form-dialog" aria-labelledby="form-title"></dialog>
@@ -39,5 +89,6 @@
   <script src="planner.js"></script>
   <script src="materials.js"></script>
   <script src="app.js"></script>
+  <script src="intro.js"></script>
 </body>
 </html>

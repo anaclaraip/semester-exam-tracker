@@ -16,6 +16,7 @@ const DEFAULT_SETTINGS = {
   breakLength: 10,
   finalRevisionDays: 3,
   blockedDates: [],
+  playIntro: true,
 };
 
 /* ---------- Dates (always local YYYY-MM-DD strings) ---------- */

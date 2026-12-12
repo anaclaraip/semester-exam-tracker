@@ -102,7 +102,33 @@ function render() {
     if (a.dataset.view === ui.view) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   });
-  viewEl.innerHTML = { today: viewToday, calendar: viewCalendar, subjects: viewSubjects, materials: viewMaterials, settings: viewSettings }[ui.view]();
+  const body = { today: viewToday, calendar: viewCalendar, subjects: viewSubjects, materials: viewMaterials, settings: viewSettings }[ui.view]();
+  viewEl.innerHTML = viewHead() + body;
+}
+
+/* Editorial page header: eyebrow, title, one-line summary. */
+function viewHead() {
+  const meta = {
+    today: [fmtLong(plan.today), "Today", todaySummary()],
+    calendar: ["Revision schedule", "Calendar", "Every session, review and deadline, day by day."],
+    subjects: ["Exam tracking", "Subjects", "Syllabus, progress and deadlines for each exam."],
+    materials: ["Course library", "Materials", "Slides, notes and past exams, turned into study topics."],
+    settings: ["Preferences", "Settings", "When you study, and how Realm plans it."],
+  }[ui.view];
+  return `<header class="view-head">
+    <p class="eyebrow">${esc(meta[0])}</p>
+    <h1 class="view-title">${esc(meta[1])}</h1>
+    ${meta[2] ? `<p class="view-lede">${esc(meta[2])}</p>` : ""}
+  </header>`;
+}
+
+function todaySummary() {
+  const pending = (plan.days.get(plan.today) || { tasks: [] }).tasks;
+  const done = state.log.filter((l) => l.date === plan.today).length;
+  if (!state.subjects.length) return "Add an exam to start your plan.";
+  if (!pending.length) return done ? `All ${plural(done, "session")} done. Well studied.` : "Nothing scheduled today.";
+  const minutes = pending.reduce((n, t) => n + t.minutes, 0);
+  return `${plural(pending.length, "session")} · ${minutes} min left${done ? ` · ${done} done` : ""}`;
 }
 
 /* ---------- Shared pieces ---------- */
@@ -117,7 +143,8 @@ function taskTitle(t) {
 
 function taskRow(t, { showDate = false } = {}) {
   const subject = subjectById(t.subjectId);
-  const when = [showDate && t.date ? fmtShort(t.date) : "", t.start != null ? `${hhmm(t.start)}–${hhmm(t.end)}` : ""].filter(Boolean).join(" · ");
+  const when = showDate && t.date ? fmtShort(t.date) : "";
+  const time = t.start != null ? `<span>${hhmm(t.start)}</span><span>${hhmm(t.end)}</span>` : t.done ? `<span>Done</span>` : "";
   const notes = [`${t.minutes} min`];
   if (t.done) notes.push(t.grade ? `done · rated ${GRADE_LABEL[Math.round(t.grade)].toLowerCase()}` : "done");
   else {
@@ -125,23 +152,18 @@ function taskRow(t, { showDate = false } = {}) {
     if (t.overdue) notes.push("overdue");
     if (t.overflow) notes.push("over your daily time");
   }
-  return `<li class="task${t.done ? " is-done" : ""}">
+  return `<li class="task${t.done ? " is-done" : ""}${t.overdue ? " is-overdue" : ""}">
+    <div class="task-time">${time}</div>
     <div class="task-main">
       <div class="task-meta"><span class="chip chip-${t.type}">${TASK_LABEL[t.type]}</span><span>${esc(subject ? subject.name : "Deleted subject")}</span>${when ? `<span>${when}</span>` : ""}</div>
       <div class="task-title">${esc(taskTitle(t))}</div>
       <small>${notes.join(" · ")}</small>
     </div>
-    ${t.done ? `<span class="done-mark" aria-label="Done">✓</span>` : `<button class="btn-small" data-action="start-task" data-key="${esc(t.key)}">Start</button>`}
+    ${t.done ? `<span class="done-mark" aria-label="Done">✓</span>` : `<button class="btn-small btn-start" data-action="start-task" data-key="${esc(t.key)}">Start <span aria-hidden="true">→</span></button>`}
   </li>`;
 }
 
 const doneTasksOn = (date) => state.log.filter((l) => l.date === date).map((l) => ({ ...l, done: true }));
-
-function examBadge(s) {
-  const daysLeft = daysBetween(plan.today, s.examDate);
-  const text = daysLeft < 0 ? "Exam passed" : daysLeft === 0 ? "Today!" : `${daysLeft}d left`;
-  return `<span class="badge ${daysLeft >= 0 && daysLeft <= 7 ? "urgent" : ""}">${text}</span>`;
-}
 
 function meter(label, frac, text) {
   const pct = Math.round(Math.max(0, Math.min(1, frac)) * 100);
@@ -165,22 +187,27 @@ function subjectCard(s) {
     phase = `Learn everything by <strong>${fmtShort(info.learnBy)}</strong>`;
     if (info.finalStart) phase += ` · final revision ${fmtShort(info.finalStart)}${info.finalEnd !== info.finalStart ? ` – ${fmtShort(info.finalEnd)}` : ""}`;
   }
-  return `<article class="card subject-card${ui.subjectId === s.id && ui.view === "subjects" ? " is-selected" : ""}">
+  const daysLeft = daysBetween(plan.today, s.examDate);
+  const countdown = daysLeft < 0 ? "Done" : daysLeft === 0 ? "Today" : String(daysLeft);
+  return `<article class="card subject-card${ui.subjectId === s.id && ui.view === "subjects" ? " is-selected" : ""}${daysLeft >= 0 && daysLeft <= 7 ? " is-soon" : ""}">
     <div class="subject-header">
       <div>
         <strong>${esc(s.name)}</strong>
-        <div class="small muted">Exam: ${fmtLong(s.examDate)}</div>
+        <div class="small muted">Exam ${fmtLong(s.examDate)}</div>
       </div>
       <div>
-        ${examBadge(s)}
         <button class="btn-delete" data-action="delete-subject" data-id="${s.id}" title="Delete subject" aria-label="Delete ${esc(s.name)}">✕</button>
       </div>
     </div>
-    ${status ? `<span class="status status-${status[1]}">${status[0]}</span>` : ""}
+    <div class="countdown">
+      <span class="countdown-num">${countdown}</span>
+      <span class="countdown-label">${daysLeft > 0 ? `day${daysLeft === 1 ? "" : "s"} to the exam` : daysLeft === 0 ? "Exam day" : "Exam passed"}</span>
+      ${status ? `<span class="status status-${status[1]}">${status[0]}</span>` : ""}
+    </div>
     ${meter("Covered", total ? learned / total : 0, `${learned}/${total} topics`)}
     ${meter("Recall strength", memory / 100, learned ? `${memory}%` : "–")}
     ${phase ? `<p class="small phase">${phase}</p>` : ""}
-    <button class="btn-ghost btn-small" data-action="open-subject" data-id="${s.id}">Open syllabus</button>
+    <button class="btn-text" data-action="open-subject" data-id="${s.id}">Open syllabus <span aria-hidden="true">→</span></button>
   </article>`;
 }
 
@@ -222,19 +249,19 @@ function viewToday() {
   return `${notices}
   <section class="card due-section">
     <div class="section-head">
-      <h2>Today (<span>${pending.length}</span>)</h2>
-      <span class="small">${fmtLong(today)}${minutes ? ` · ${minutes} min left` : ""}</span>
+      <h2><span class="section-num">01</span>Sessions${pending.length ? ` <span class="count">${pending.length}</span>` : ""}</h2>
+      <span class="small muted">${minutes ? `${minutes} min left` : ""}</span>
     </div>
     <ul class="task-list">
       ${pending.map((t) => taskRow(t)).join("")}
       ${done.map((t) => taskRow(t)).join("")}
       ${!pending.length && !done.length ? `<li class="empty">Nothing scheduled today. Enjoy the break, or start tomorrow's work early from the calendar.</li>` : ""}
-      ${!pending.length && done.length ? `<li class="empty">All done for today. Great work!</li>` : ""}
+      ${!pending.length && done.length ? `<li class="empty">All done for today. Well studied.</li>` : ""}
     </ul>
   </section>
 
   <section class="card">
-    <h2>Coming up</h2>
+    <h2><span class="section-num">02</span>Coming up</h2>
     ${upcoming.length ? `<div class="upcoming">${upcoming
       .map((e) => `<div class="upcoming-day">
           <div class="upcoming-head"><strong>${esc(relDay(e.date))}</strong><span class="small muted">${e.tasks.reduce((n, t) => n + t.minutes, 0)} min</span></div>
@@ -243,7 +270,7 @@ function viewToday() {
       .join("")}</div>` : `<p>Nothing planned yet. Add topics to your subjects or upload materials.</p>`}
   </section>
 
-  <h2 class="section-title">exams</h2>
+  <h2 class="section-title"><span class="section-num">03</span>Exams</h2>
   <section class="subjects-grid">${active.map(subjectCard).join("") || `<p>No upcoming exams.</p>`}</section>`;
 }
 
@@ -309,7 +336,7 @@ function viewCalendar() {
 
   <section class="card">
     <div class="section-head">
-      <h2>${esc(relDay(selected) === fmtShort(selected) ? fmtLong(selected) : `${relDay(selected)} · ${fmtShort(selected)}`)}</h2>
+      <h2>${esc(relDay(selected) === fmtShort(selected) ? fmtLong(selected) : `${relDay(selected).replace(/^./, c => c.toUpperCase())} · ${fmtShort(selected)}`)}</h2>
       <span class="small muted">${isOff ? "Rest day" : `${base} min available`}</span>
     </div>
     ${dayExams.map((s) => `<div class="notice notice-exam"><strong>Exam:</strong> ${esc(s.name)}</div>`).join("")}
@@ -746,6 +773,17 @@ function viewSettings() {
   </section>
 
   <section class="card">
+    <h2>Intro</h2>
+    <form data-form="intro" class="intro-setting">
+      <label class="check-row">
+        <input type="checkbox" name="playIntro" ${S.playIntro !== false ? "checked" : ""} data-change="intro-toggle" />
+        <span>Play the intro when I open Realm <span class="small muted">(once per browser tab; never with a direct link to a section)</span></span>
+      </label>
+      <button type="button" class="btn-ghost btn-small" data-action="replay-intro">Replay intro now</button>
+    </form>
+  </section>
+
+  <section class="card">
     <h2>Your data</h2>
     <p class="small">Everything is saved in this browser on this device. Export a backup to move to another device or browser. Backups contain your syllabus, progress and the text of your materials, but not the original files.</p>
     <div class="row">
@@ -1170,6 +1208,12 @@ const actions = {
     commit();
   },
   export: () => exportBackup(),
+  "replay-intro": () => {
+    try {
+      sessionStorage.removeItem("realm.entered");
+    } catch (e) {}
+    location.href = `${location.pathname}?intro`;
+  },
   reset: async () => {
     if (!confirm("Delete all subjects, progress and uploaded materials from this browser? This can't be undone.")) return;
     localStorage.removeItem(STORE_KEY);
@@ -1286,6 +1330,11 @@ const changes = {
   files: (el) => {
     const names = Array.from(el.files).map((f) => f.name);
     el.closest("[data-dropzone]").querySelector(".dz-files").textContent = names.join(", ");
+  },
+  "intro-toggle": (el) => {
+    state.settings.playIntro = el.checked;
+    persist();
+    toast(el.checked ? "The intro will play when you open Realm." : "Realm will open straight to your dashboard.");
   },
   "import-backup": (el) => {
     if (el.files[0]) importBackup(el.files[0]);
