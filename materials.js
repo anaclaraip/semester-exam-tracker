@@ -626,7 +626,10 @@ function matchQuestions(subject, questions) {
   for (const d of docs) for (const tok of d.w.keys()) df.set(tok, (df.get(tok) || 0) + 1);
   const idf = (tok) => Math.log((docs.length + 1) / ((df.get(tok) || 0) + 0.5));
 
+  const valid = new Set(subject.topics.map((t) => t.id));
   for (const q of questions) {
+    // Links set by hand or by the AI analysis are kept while their topic exists.
+    if (q.pinned && q.topicId && valid.has(q.topicId)) continue;
     const qt = new Set(tokens(q.text));
     let best = null;
     for (const d of docs) {

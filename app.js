@@ -4,6 +4,10 @@
  * The whole UI is re-rendered from `state` after every change; the study plan
  * is recomputed at the same time (see planner.js), so it always reflects what
  * has actually been done.
+ *
+ * Modules: store (data) · srs · learning (objectives, stages) · methods ·
+ * estimate · planner · materials (reading files) · ai · assess · app (views) ·
+ * session (study sessions) · mock (mock exams) · main (start-up).
  */
 
 let state = loadState();
@@ -11,7 +15,7 @@ let plan = null;
 let examIndex = new Map();
 
 const VIEWS = ["today", "calendar", "subjects", "materials", "settings"];
-const ui = { view: "today", subjectId: null, calMonth: null, calDay: null, jobs: [], busy: false, missed: null, session: null, uploadSubject: null, uploadKind: "slides", collapsed: new Set() };
+const ui = { view: "today", subjectId: null, calMonth: null, calDay: null, jobs: [], busy: false, missed: null, session: null, uploadSubject: null, uploadKind: "slides", collapsed: new Set(), openTopics: new Set() };
 
 const viewEl = document.getElementById("view");
 const sessionEl = document.getElementById("session");
@@ -156,6 +160,11 @@ function taskRow(t, { showDate = false } = {}) {
   const when = showDate && t.date ? fmtShort(t.date) : "";
   const time = t.start != null ? `<span>${hhmm(t.start)}</span><span>${hhmm(t.end)}</span>` : t.done ? `<span>Done</span>` : "";
   const notes = [`${t.minutes} min`];
+  const tt = t.topicId && findTopic(t.topicId).topic;
+  if (tt && !t.done) {
+    const goals = objectivesFor(tt, TASK_STAGE[t.type] || tt.stage).length;
+    if (goals) notes.push(plural(goals, "goal"));
+  }
   if (t.done) notes.push(t.grade ? `done · rated ${GRADE_LABEL[Math.round(t.grade)].toLowerCase()}` : "done");
   else {
     notes.push(`deadline ${relDay(t.deadline)}`);
@@ -165,7 +174,7 @@ function taskRow(t, { showDate = false } = {}) {
   return `<li class="task${t.done ? " is-done" : ""}${t.overdue ? " is-overdue" : ""}">
     <div class="task-time">${time}</div>
     <div class="task-main">
-      <div class="task-meta"><span class="chip chip-${t.type}">${TASK_LABEL[t.type]}</span><span>${esc(subject ? subject.name : "Deleted subject")}</span>${when ? `<span>${when}</span>` : ""}</div>
+      <div class="task-meta"><span class="chip chip-${t.type}">${TASK_LABEL[t.type] || "Session"}</span>${TASK_STAGE[t.type] && STAGE_LABEL[TASK_STAGE[t.type]] !== TASK_LABEL[t.type] ? `<span class="stage-chip stage-${TASK_STAGE[t.type]}">${STAGE_LABEL[TASK_STAGE[t.type]]}</span>` : ""}<span>${esc(subject ? subject.name : "Deleted subject")}</span>${when ? `<span>${when}</span>` : ""}</div>
       <div class="task-title">${esc(taskTitle(t))}</div>
       <small>${notes.join(" · ")}</small>
     </div>
@@ -199,11 +208,20 @@ function trendStrip(t) {
 function subjectStats(s) {
   const studied = s.topics.filter((t) => t.status !== "new");
   const memory = studied.length ? Math.round((100 * studied.reduce((n, t) => n + retention(t, plan.today), 0)) / studied.length) : 0;
-  return { learned: studied.length, total: s.topics.length, memory, info: plan.info[s.id] };
+  return { learned: studied.length, total: s.topics.length, memory, info: plan.info[s.id], ready: readiness(s, hitsOf), stages: stageCounts(s) };
+}
+
+/* LEARN / PRACTISE / MASTER: how many topics are in each stage. */
+function stageStrip(c) {
+  if (!c.total) return "";
+  return `<div class="stage-strip" role="img" aria-label="${c.learn} topics in Learn, ${c.practise} in Practise, ${c.master} in Master, ${c.mastered} mastered">
+    <div class="stage-strip-bar">${STAGES.map((st) => (c[st] ? `<i class="seg-${st}" style="flex:${c[st]}"></i>` : "")).join("")}</div>
+    <div class="stage-strip-legend small">${STAGES.map((st) => `<span><i class="seg-${st}"></i>${STAGE_LABEL[st]} ${c[st]}</span>`).join("")}${c.mastered ? `<span>· ${c.mastered} mastered</span>` : ""}</div>
+  </div>`;
 }
 
 function subjectCard(s) {
-  const { learned, total, memory, info } = subjectStats(s);
+  const { learned, total, memory, info, ready, stages } = subjectStats(s);
   const status = info && PLAN_STATUS[info.status];
   let phase = "";
   if (info && info.learnBy) {
@@ -227,7 +245,8 @@ function subjectCard(s) {
       <span class="countdown-label">${daysLeft > 0 ? `day${daysLeft === 1 ? "" : "s"} to the exam` : daysLeft === 0 ? "Exam day" : "Exam passed"}</span>
       ${status ? `<span class="status status-${status[1]}">${status[0]}</span>` : ""}
     </div>
-    ${meter("Covered", total ? learned / total : 0, `${learned}/${total} topics`)}
+    ${meter("Exam readiness", ready, total ? `${Math.round(ready * 100)}%` : "–")}
+    ${stageStrip(stages)}
     ${meter("Recall strength", memory / 100, learned ? `${memory}%` : "–")}
     ${phase ? `<p class="small phase">${phase}</p>` : ""}
     <button class="btn-text" data-action="open-subject" data-id="${s.id}">Open syllabus <span aria-hidden="true">→</span></button>
@@ -247,6 +266,9 @@ function viewToday() {
     notices += `<div class="notice"><span>${plural(ui.missed.count, "session")} from ${fmtShort(ui.missed.date)} weren't finished. They've been moved into the coming days and your plan has been rebalanced.</span><button class="btn-ghost btn-small" data-action="dismiss-missed">Got it</button></div>`;
   }
   for (const w of plan.warnings) notices += `<div class="notice notice-warn">${esc(w)}</div>`;
+  if (state.migratedFrom) {
+    notices += `<div class="notice"><span><strong>Realm has a new learning system.</strong> Every topic now moves through Learn → Practise → Master, with measurable goals for each session and a short assessment at the end. Your topics, documents and history were kept, and your progress so far was carried over.</span><button class="btn-ghost btn-small" data-action="dismiss-upgrade">Got it</button></div>`;
+  }
 
   if (!state.subjects.length) {
     return `${notices}
@@ -254,10 +276,10 @@ function viewToday() {
       <h2>Get started</h2>
       <ol class="steps">
         <li><a href="#subjects">Add a subject</a> and its exam date.</li>
-        <li><a href="#materials">Upload your slides, notes and past exams</a>. Realm turns them into a syllabus of study topics.</li>
+        <li><a href="#materials">Upload your slides, notes and past exams</a>. Realm turns them into a syllabus of study topics with learning goals.</li>
         <li><a href="#settings">Set how much time you can study</a> on each day.</li>
       </ol>
-      <p>Your day-by-day plan, spaced reviews and practice exams then appear here.</p>
+      <p>Realm then estimates how much time you need, and plans every topic through three stages: <strong>Learn</strong> (understand it), <strong>Practise</strong> (apply it on your own) and <strong>Master</strong> (remember it under exam conditions).</p>
     </section>`;
   }
 
@@ -308,7 +330,7 @@ function viewToday() {
     ${upcoming.length ? `<div class="upcoming">${upcoming
       .map((e) => `<div class="upcoming-day">
           <div class="upcoming-head"><strong>${esc(relDay(e.date))}</strong><span class="small muted">${e.tasks.reduce((n, t) => n + t.minutes, 0)} min</span></div>
-          <ul>${e.tasks.map((t) => `<li><span class="chip chip-${t.type}">${TASK_LABEL[t.type]}</span> ${esc(taskTitle(t))}</li>`).join("")}</ul>
+          <ul>${e.tasks.map((t) => `<li><span class="chip chip-${t.type}">${TASK_LABEL[t.type] || "Session"}</span> ${esc(taskTitle(t))}</li>`).join("")}</ul>
         </div>`)
       .join("")}</div>` : `<p>Nothing planned yet. Add topics to your subjects or upload materials.</p>`}
   </section>
@@ -413,6 +435,7 @@ function subjectDetail(s) {
   const loose = s.topics.filter((t) => !valid.has(t.chapterId));
   const chapters = [...s.chapters.map((c) => ({ ...c, topics: s.topics.filter((t) => t.chapterId === c.id) }))];
   if (loose.length) chapters.push({ id: "", title: "Other topics", topics: loose });
+  const fmt = s.examFormat || {};
 
   const picked = selectedIds(s);
   return `<section class="card syllabus" id="syllabus">
@@ -423,25 +446,33 @@ function subjectDetail(s) {
     <form class="subject-meta" data-form="subject-meta" data-id="${s.id}">
       <label class="field"><span>Name</span><input name="name" value="${esc(s.name)}" required /></label>
       <label class="field"><span>Exam date</span><input type="date" name="examDate" value="${s.examDate}" required /></label>
+      <label class="field field-narrow"><span>Exam length (min)</span><input type="number" name="examMinutes" min="0" max="600" step="5" value="${fmt.minutes || ""}" placeholder="${examStyleOf(s, state).minutes || "e.g. 90"}" /></label>
+      <label class="field field-narrow"><span>Total marks</span><input type="number" name="examMarks" min="0" max="1000" value="${fmt.marks || ""}" placeholder="${examStyleOf(s, state).marks || "optional"}" /></label>
+      <label class="field"><span>What you already know</span><select name="priorKnowledge">${Object.entries(PRIOR_LABEL).map(([k, v]) => `<option value="${k}" ${s.priorKnowledge === k ? "selected" : ""}>${v}</option>`).join("")}</select></label>
       <button type="submit" class="btn-ghost">Save</button>
     </form>
 
+    ${s.topics.length ? workloadPanel(s) : ""}
+    ${s.topics.length ? methodPanel(s) : ""}
     ${examInsights(s)}
+    ${mockPanel(s)}
 
-    ${chapters.length ? `<p class="small syllabus-help">Tick topics, or a chapter to take all of its topics, to build a practice session from just those. <span class="legend"><span class="status-dot status-new"></span>Not started <span class="status-dot status-learning"></span>Learning <span class="status-dot status-strong"></span>Strong</span></p>` : `<p>No topics yet. <a href="#materials">Upload slides or notes</a> to build the syllabus automatically, or add chapters and topics by hand below.</p>`}
+    <h3 class="syllabus-title">Topics</h3>
+    ${chapters.length ? `<p class="small syllabus-help">Every topic moves through <span class="stage-chip stage-learn">Learn</span> understand it, <span class="stage-chip stage-practise">Practise</span> apply it on your own, <span class="stage-chip stage-master">Master</span> remember it under exam conditions. Tick topics, or a chapter to take all of its topics, to build a practice session or mock exam from just those; open a topic to focus on single subtopics.</p>` : `<p>No topics yet. <a href="#materials">Upload slides or notes</a> to build the syllabus automatically, or add chapters and topics by hand below.</p>`}
     ${chapters
       .map((c) => {
-        const learned = c.topics.filter((t) => t.status !== "new").length;
+        const studied = c.topics.filter((t) => t.status !== "new").length;
         const key = c.id || `loose-${s.id}`;
         const collapsed = ui.collapsed.has(key);
         const nPicked = c.topics.filter((t) => picked.has(t.id)).length;
         const all = c.topics.length > 0 && nPicked === c.topics.length;
+        const mastered = c.topics.filter((t) => t.masteredOn).length;
         return `<div class="chapter${collapsed ? " is-collapsed" : ""}">
         <div class="chapter-head">
           ${c.topics.length ? `<input type="checkbox" class="pick" id="pickc-${key}" data-change="pick-chapter" data-subject="${s.id}" data-chapter="${c.id}" ${all ? "checked" : ""} ${nPicked && !all ? "data-indeterminate" : ""} aria-label="Select all ${plural(c.topics.length, "topic")} in ${esc(c.title)}" />` : `<span class="pick-spacer"></span>`}
           <button type="button" class="chapter-toggle" data-action="toggle-chapter" data-key="${key}" aria-expanded="${!collapsed}">
             <span class="chapter-title">${esc(c.title)}</span>
-            <span class="small muted">${nPicked ? `<span class="picked-count">${nPicked} selected</span> · ` : ""}${learned}/${c.topics.length} studied</span>
+            <span class="small muted">${nPicked ? `<span class="picked-count">${nPicked} selected</span> · ` : ""}${studied}/${c.topics.length} started${mastered ? ` · ${mastered} mastered` : ""}</span>
             <span class="chev" aria-hidden="true"></span>
           </button>
           ${c.id ? `<button class="btn-delete" data-action="delete-chapter" data-subject="${s.id}" data-id="${c.id}" aria-label="Delete chapter ${esc(c.title)}">✕</button>` : ""}
@@ -464,6 +495,75 @@ function subjectDetail(s) {
   </section>`;
 }
 
+/* ---------- Workload estimate ---------- */
+
+function workloadPanel(s) {
+  if (s.examDate <= plan.today) return "";
+  const e = subjectEstimate(s, state, examIndex, plan.today);
+  const type = SUBJECT_TYPES[subjectType(s)];
+  const cell = (label, sub, total, left) => `<div class="wl-cell">
+      <span class="wl-label">${label}</span><span class="small muted">${sub}</span>
+      <strong class="wl-num">${fmtHours(total)}</strong>
+      <span class="small">${left ? `${fmtHours(left)} left` : "done"}</span>
+    </div>`;
+  const dayName = (d) => fmtDay(addDays("2024-01-07", d), { weekday: "short" });
+  const status = e.sufficient
+    ? `<p class="wl-verdict is-ok"><strong>Enough time.</strong> About ${fmtHours(e.remainingMinutes)} of work left and ${fmtHours(e.availableForSubject)} of your study time before the exam${e.competing > 1 ? ` (your time is shared with ${plural(e.competing - 1, "other exam")} on or before this date)` : ""}.</p>`
+    : `<p class="wl-verdict is-short"><strong>Not enough time at your current availability.</strong> All exams up to this one need about ${fmtHours(e.demand)}, but you have ${fmtHours(e.available)} of study time before ${fmtShort(s.examDate)}: about ${fmtHours(e.shortfall)} short.</p>`;
+  const tips = [
+    `about <strong>${fmtHours(e.perDay)}</strong> for this subject per study day`,
+    `<strong>${e.daysPerWeek}</strong> study day${e.daysPerWeek === 1 ? "" : "s"} a week`,
+    `<strong>${e.studyDaysNeeded}</strong> study day${e.studyDaysNeeded === 1 ? "" : "s"} to finish the remaining work`,
+  ];
+  return `<section class="workload" aria-labelledby="wl-${s.id}">
+    <div class="section-head"><h3 id="wl-${s.id}">Study time needed</h3><span class="small muted">${fmtHours(e.totalMinutes)} in total · ${fmtHours(e.remainingMinutes)} left · ${plural(e.daysLeft, "day")} to the exam</span></div>
+    <div class="wl-grid">
+      ${cell("Learn", "Theory and concepts", e.total.learn, e.remaining.learn)}
+      ${cell("Practise", type.label === "Concepts and theory" ? "Application and cases" : "Exercises and application", e.total.practise, e.remaining.practise)}
+      ${cell("Master", "Revision and retention", e.total.master, e.remaining.master)}
+      ${cell("Mock exams", e.mocks.count ? `${plural(e.mocks.count, "paper")} to sit` : "None left to sit", e.mocks.minutes, e.mocks.minutes)}
+    </div>
+    ${status}
+    <p class="small">Recommended: ${tips.join(", ")}.</p>
+    ${e.schedule ? `<div class="wl-schedule"><p class="small"><strong>A weekly schedule that would fit:</strong> ${[1, 2, 3, 4, 5, 6, 0].map((d) => `${dayName(d)} ${e.schedule[d] ? fmtHours(e.schedule[d]) : "rest"}`).join(" · ")}</p><button type="button" class="btn-ghost btn-small" data-action="apply-schedule" data-subject="${s.id}">Use this weekly schedule</button></div>` : ""}
+    ${e.strategy ? `<div class="wl-strategy"><h4>Prioritised plan if you can't add time</h4>
+      ${e.strategy.full.length ? `<p class="small"><strong>Take through all three stages</strong> (examined most, or weakest): ${e.strategy.full.map((t) => esc(t.title)).join(", ")}</p>` : ""}
+      ${e.strategy.essentials.length ? `<p class="small"><strong>Learn the essentials only:</strong> ${e.strategy.essentials.map((t) => esc(t.title)).join(", ")}</p>` : ""}
+      ${e.strategy.later.length ? `<p class="small"><strong>Only if time frees up:</strong> ${e.strategy.later.map((t) => esc(t.title)).join(", ")}</p>` : ""}
+    </div>` : ""}
+    <details class="wl-details"><summary class="small">Time per topic</summary>
+      <table class="topic-table"><thead><tr><th>Topic</th><th>Learn</th><th>Practise</th><th>Master</th><th>Left</th></tr></thead><tbody>
+      ${e.topics.map(({ t, e: te }) => `<tr><td>${esc(t.title)}</td><td>${fmtHours(te.total.learn)}</td><td>${fmtHours(te.total.practise)}</td><td>${fmtHours(te.total.master)}</td><td>${te.left ? fmtHours(te.left) : "–"}</td></tr>`).join("")}
+      </tbody></table>
+    </details>
+    <p class="small muted">These are adaptive estimates, not guarantees. They come from the size and difficulty of your material, the ${esc(type.label.toLowerCase())} method, what you already know, your assessment results${e.pace.sessions >= 3 ? ` and your measured pace (you take about ${Math.round(e.pace.factor * 100)}% of the planned time)` : ""}, and they update as you study.</p>
+  </section>`;
+}
+
+/* ---------- Learning method ---------- */
+
+function methodPanel(s) {
+  const p = subjectProfile(s);
+  const source = p.source === "user" ? "Chosen by you" : p.source === "ai" ? "Recommended from the AI analysis of your documents" : "Detected from your subject and materials";
+  return `<section class="method-panel" aria-labelledby="mp-${s.id}">
+    <div class="section-head">
+      <h3 id="mp-${s.id}">How to study it</h3>
+      <label class="diff"><span>Method</span>
+        <select class="select-small" data-change="subject-type" data-id="${s.id}" aria-label="Learning method for ${esc(s.name)}">
+          <option value="auto" ${p.source !== "user" ? "selected" : ""}>Automatic${p.source !== "user" ? ` (${esc(p.label)})` : ""}</option>
+          ${Object.entries(SUBJECT_TYPES).map(([k, v]) => `<option value="${k}" ${p.source === "user" && p.type === k ? "selected" : ""}>${esc(v.label)}</option>`).join("")}
+        </select>
+      </label>
+    </div>
+    <p><strong>${esc(p.label)}</strong> <span class="small muted">· ${source}</span></p>
+    <p class="small">Why: ${esc(p.reason)}</p>
+    <div class="stage-methods">${STAGES.map((st) => `<div><span class="stage-chip stage-${st}">${STAGE_LABEL[st]}</span><p class="small">${esc(p.stages[st])}</p></div>`).join("")}</div>
+    <details class="wl-details"><summary class="small">Recommended methods and why they work</summary>
+      <ul class="method-list">${p.methods.map(([m, why]) => `<li><strong>${esc(m)}</strong><span class="small">${esc(why)}</span></li>`).join("")}</ul>
+    </details>
+  </section>`;
+}
+
 /* ---------- Topic selection ---------- */
 
 function selectedIds(s) {
@@ -472,9 +572,11 @@ function selectedIds(s) {
 }
 function setSelection(s, ids) {
   state.selection[s.id] = [...ids];
+  for (const t of s.topics) if (!ids.has(t.id)) delete state.subSelection[t.id];
   persist();
   render();
 }
+const subFocus = (t) => (state.subSelection[t.id] || []).filter((x) => t.subtopics.includes(x));
 
 /* What a practice session over these topics would contain. */
 function poolFor(s, ids) {
@@ -488,49 +590,64 @@ function poolFor(s, ids) {
 function pickBar(s, picked) {
   if (!picked.size) {
     return `<div class="pick-bar" role="region" aria-label="Practice selection">
-      <p class="pick-summary"><strong>No topics selected.</strong> <span class="muted">Scheduled practice covers the whole subject; select topics to practise just those.</span></p>
+      <p class="pick-summary"><strong>No topics selected.</strong> <span class="muted">Scheduled sessions cover the whole subject; select topics to practise just those.</span></p>
       <div class="row"><button type="button" class="btn-ghost btn-small" data-action="pick-all" data-subject="${s.id}">Select all topics</button></div>
     </div>`;
   }
   const chosen = s.topics.filter((t) => picked.has(t.id));
   const pool = poolFor(s, picked);
+  const ai = realmAI.enabled();
   const n = Math.min(pool.total, 12);
+  const focus = chosen.flatMap((t) => subFocus(t).map((x) => `${x}`));
   const names = chosen.slice(0, 3).map((t) => esc(t.title)).join(", ") + (chosen.length > 3 ? ` and ${chosen.length - 3} more` : "");
+  const goals = chosen.reduce((k, t) => k + t.objectives.length, 0);
+  const what = ai
+    ? `Realm writes 8 new questions from these topics' documents and ${plural(goals, "learning goal")}${pool.exam ? `, in the style of ${plural(pool.exam, "linked past-exam question")}` : ""}, and marks your answers.`
+    : pool.total
+      ? `${plural(pool.total, "question")} available: ${pool.cards} from your topics${pool.exam ? `, ${pool.exam} from past exams` : ""}. A session asks ${n}.`
+      : "No questions for these topics yet. Add key points or your own questions via Edit, upload a past exam, or turn on AI to have questions written for you.";
   return `<div class="pick-bar is-active" role="region" aria-label="Practice selection" aria-live="polite">
     <div class="pick-summary">
       <p><strong>${plural(chosen.length, "topic")} selected</strong> · ${names}</p>
-      <p class="small">${pool.total ? `${plural(pool.total, "question")} available: ${pool.cards} from your topics${pool.exam ? `, ${pool.exam} from past exams` : ""}. A session asks ${n}.` : "No questions for these topics yet. Add key points or your own questions via Edit, or upload a past exam."}</p>
+      ${focus.length ? `<p class="small">Focus: ${focus.slice(0, 4).map(esc).join(", ")}${focus.length > 4 ? ` and ${focus.length - 4} more subtopics` : ""}</p>` : ""}
+      <p class="small">${what}</p>
     </div>
     <div class="row">
-      <button type="button" data-action="practise-selection" data-subject="${s.id}" ${pool.total ? "" : "disabled"}>Practise ${pool.total ? plural(n, "question") : "selected"}</button>
+      <button type="button" data-action="practise-selection" data-subject="${s.id}" ${pool.total || ai ? "" : "disabled"}>Practise ${ai ? "selected topics" : pool.total ? plural(n, "question") : "selected"}</button>
+      ${ai ? `<button type="button" class="btn-ghost btn-small" data-action="mock-generate" data-subject="${s.id}">Mock exam</button>` : ""}
       <button type="button" class="btn-ghost btn-small" data-action="pick-clear" data-subject="${s.id}">Clear</button>
     </div>
   </div>`;
 }
 
+const RELEVANCE_LABEL = { supporting: "Supporting", supplementary: "Supplementary" };
+
 function topicRow(s, t, isPicked) {
   const tasks = plan.byTopic.get(t.id) || [];
-  const learnTask = tasks.find((x) => x.type === "learn");
-  const next = tasks.find((x) => x.type !== "learn");
+  const next = tasks[0];
   const hits = hitsOf(t.id);
   const gap = knowledgeGap(t);
+  const est = topicEstimate(t, s, { pace: personalPace(state).factor, hits: hits.count });
+  const p = est.progress;
+  const focus = subFocus(t);
   const meta = [];
-  if (t.status === "new") {
-    if (learnTask) meta.push(`Learn <strong>${relDay(learnTask.date)}</strong> · deadline ${fmtShort(learnTask.deadline)}`);
-    else if (s.examDate > plan.today) meta.push("Not scheduled yet");
-  } else {
-    meta.push(`Recall ${Math.round(retention(t, plan.today) * 100)}%`);
-    if (next) meta.push(`next ${TASK_LABEL[next.type].toLowerCase()} <strong>${relDay(next.date)}</strong> (by ${fmtShort(next.deadline)})`);
-  }
-  meta.push(`~${learnMinutes(t)} min`);
+  if (t.masteredOn) meta.push(`Mastered ${fmtShort(t.masteredOn)}`);
+  if (next) meta.push(`next: ${TASK_LABEL[next.type].toLowerCase()} <strong>${relDay(next.date)}</strong>`);
+  else if (t.status === "new" && s.examDate > plan.today) meta.push("Not scheduled yet");
+  if (t.status !== "new") meta.push(`recall ${Math.round(retention(t, plan.today) * 100)}%`);
+  meta.push(est.left ? `~${fmtHours(est.left)} left` : "no time left needed");
   if (t.srs.lapses) meta.push(`forgotten ${plural(t.srs.lapses, "time")}`);
   if (hits.count) meta.push(`<span class="exam-hit">★ ${plural(hits.count, "past-exam question")}${hits.exams.size > 1 ? ` in ${hits.exams.size} exams` : ""}</span>`);
+  const primary = { learn: "Learn now", practise: "Practise now", master: "Review now" }[t.stage];
+  const open = ui.openTopics.has(t.id);
 
   return `<div class="topic-item${isPicked ? " is-picked" : ""}${gap ? " has-gap" : ""}">
-    <input type="checkbox" class="pick" id="pick-${t.id}" data-change="pick-topic" data-subject="${s.id}" data-id="${t.id}" ${isPicked ? "checked" : ""} />
+    <input type="checkbox" class="pick" id="pick-${t.id}" data-change="pick-topic" data-subject="${s.id}" data-id="${t.id}" ${isPicked ? "checked" : ""} ${isPicked && focus.length ? 'data-indeterminate aria-describedby="focus-' + t.id + '"' : ""} />
     <label class="topic-main" for="pick-${t.id}">
-      <span class="topic-title"><span class="status-dot status-${t.status}" title="${STATUS_LABEL[t.status]}"></span>${esc(t.title)}</span>
-      <small class="muted">${STATUS_LABEL[t.status]} · ${meta.join(" · ")}</small>
+      <span class="topic-title"><span class="stage-chip stage-${t.stage}${t.masteredOn ? " is-mastered" : ""}">${t.masteredOn ? "Mastered" : STAGE_LABEL[t.stage]}</span>${esc(t.title)}${t.relevance && t.relevance !== "core" ? `<span class="rel-tag">${RELEVANCE_LABEL[t.relevance]}</span>` : ""}</span>
+      <span class="mini-stages" aria-label="Learn ${Math.round(p.learn * 100)}%, Practise ${Math.round(p.practise * 100)}%, Master ${Math.round(p.master * 100)}%">${STAGES.map((st) => `<span class="mini-stage" title="${STAGE_LABEL[st]} ${Math.round(p[st] * 100)}%"><i style="width:${Math.round(p[st] * 100)}%"></i></span>`).join("")}</span>
+      <small class="muted">${meta.join(" · ")}</small>
+      ${focus.length ? `<span class="small focus-note" id="focus-${t.id}">Focus: ${focus.map(esc).join(", ")}</span>` : ""}
       ${gap ? `<span class="gap-flag">Knowledge gap${gap.concepts.length ? `: ${gap.concepts.map(esc).join(", ")}` : ""}</span>` : ""}
       ${trendStrip(t)}
     </label>
@@ -540,11 +657,22 @@ function topicRow(s, t, isPicked) {
           ${[1, 2, 3].map((d) => `<option value="${d}" ${t.difficulty === d ? "selected" : ""}>${DIFFICULTY_LABEL[d]}</option>`).join("")}
         </select>
       </label>
-      ${gap ? `<button class="btn-ghost btn-small" data-action="practise-topics" data-subject="${s.id}" data-ids="${t.id}">Practise</button>` : ""}
-      <button class="btn-text" data-action="study-topic" data-id="${t.id}">${t.status === "new" ? "Study" : "Review"} now <span aria-hidden="true">→</span></button>
+      ${gap ? `<button class="btn-ghost btn-small" data-action="practise-topics" data-subject="${s.id}" data-ids="${t.id}">Practise gap</button>` : ""}
+      <button class="btn-text" data-action="study-topic" data-id="${t.id}">${primary} <span aria-hidden="true">→</span></button>
       <button class="btn-text btn-quiet" data-action="edit-topic" data-id="${t.id}">Edit</button>
       <button class="btn-delete" data-action="delete-topic" data-id="${t.id}" aria-label="Delete ${esc(t.title)}">✕</button>
     </div>
+    <details class="topic-more" data-topic="${t.id}" ${open ? "open" : ""}>
+      <summary class="small">Goals, subtopics and time</summary>
+      <div class="topic-more-body">
+        ${t.summary ? `<p class="small">${esc(t.summary)}</p>` : ""}
+        ${t.subtopics.length ? `<div class="sub-picks"><h4>Subtopics <span class="small muted">· tick to focus practice on them</span></h4><ul>${t.subtopics
+          .map((x, i) => `<li><label class="check-row"><input type="checkbox" class="pick" id="sub-${t.id}-${i}" data-change="pick-sub" data-subject="${s.id}" data-topic="${t.id}" data-index="${i}" ${focus.includes(x) ? "checked" : ""} /><span>${esc(x)}</span></label></li>`)
+          .join("")}</ul></div>` : ""}
+        <div class="topic-goals">${STAGES.map((st) => `<div class="goal-stage"><div class="goal-stage-head"><span class="stage-chip stage-${st}">${STAGE_LABEL[st]}</span><span class="small muted">${Math.round(p[st] * 100)}% · ${est.remaining[st] ? `${fmtHours(est.remaining[st])} of ${fmtHours(est.total[st])} left` : `${fmtHours(est.total[st])}, done`}</span><button type="button" class="btn-text" data-action="start-stage" data-id="${t.id}" data-stage="${st}">${st === t.stage ? "Start" : STAGES.indexOf(st) < STAGES.indexOf(t.stage) ? "Revisit" : "Try now"} <span aria-hidden="true">→</span></button></div>${objectivesHtml(t, st)}</div>`).join("")}</div>
+        ${t.stage === "master" ? `<p class="small muted">Mastered when you've recalled it correctly on at least three separate days over a week or more, and answered exam-style questions well${p.retention.hits ? ` (${p.retention.hits} of 3 so far)` : ""}.</p>` : ""}
+      </div>
+    </details>
   </div>`;
 }
 
@@ -676,6 +804,7 @@ function docStatus(m) {
     return ["ready", qs.length ? `Ready · ${plural(qs.length, "question")}, ${linked} linked to topics` : "Ready · no questions recognised"];
   }
   if (m.kind === "reference") return ["ready", "Ready · used as a reference when Realm checks your answers"];
+  if (m.imported && m.analysedBy === "ai") return ["ready", m.imported.topics ? `Ready · organised by AI, ${plural(m.imported.topics, "topic")} in the syllabus` : "Ready · kept as study material"];
   if (m.imported) return ["ready", m.imported.topics ? `Ready · ${plural(m.imported.topics, "topic")} in the syllabus` : "Ready · kept as study material"];
   return ["ready", "Ready"];
 }
@@ -711,6 +840,7 @@ function docRow(s, m) {
     <div class="doc-actions">
       <button class="btn-ghost btn-small" data-action="preview-doc" data-id="${m.id}">Preview</button>
       <button class="btn-ghost btn-small" data-action="open-file" data-id="${m.id}">Open</button>
+      ${realmAI.enabled() && m.kind !== "reference" ? `<button class="btn-ghost btn-small" data-action="ai-analyse-doc" data-id="${m.id}" title="Have Claude organise this document's content">${m.analysedBy === "ai" ? "Re-analyse" : "Analyse with AI"}</button>` : ""}
       <button class="btn-delete" data-action="delete-material" data-id="${m.id}" aria-label="Delete ${esc(m.name)}">✕</button>
     </div>
   </li>`;
@@ -718,32 +848,61 @@ function docRow(s, m) {
 
 function pendingReview(m) {
   const s = subjectById(m.subjectId);
-  const count = m.pending.chapters.reduce((n, c) => n + c.topics.length, 0);
+  const p = m.pending;
+  const count = p.chapters.reduce((n, c) => n + c.topics.filter((t) => t.relevance !== "supplementary").length, 0);
+  const topicName = (id) => {
+    const t = s && s.topics.find((x) => x.id === id);
+    return t ? t.title : "";
+  };
+  const chapterName = (id) => {
+    const c = s && s.chapters.find((x) => x.id === id);
+    return c ? c.title : "";
+  };
+  const unit = m.format === "pptx" ? "slides" : "p.";
   return `<section class="card review-import">
     <h2>Review extracted syllabus</h2>
-    <p class="small">From <strong>${esc(m.name)}</strong> for ${esc(s ? s.name : "a deleted subject")}. Ticked topics are added to the syllabus; untick anything that isn't worth studying and fix names first. Topics with the same name as existing ones are merged.</p>
+    <p class="small">From <strong>${esc(m.name)}</strong> for ${esc(s ? s.name : "a deleted subject")}. ${p.ai ? "Organised by AI. " : ""}Ticked topics are added to the syllabus; untick anything that isn't worth studying and fix names first. ${p.ai ? "Topics marked “merges into” add their content to a topic you already have instead of duplicating it." : "Topics with the same name as existing ones are merged."}</p>
+    ${p.summary ? `<p class="small">${esc(p.summary)}</p>` : ""}
+    ${p.subjectType && SUBJECT_TYPES[p.subjectType] ? `<p class="small">Suggested study method for ${esc(s ? s.name : "this subject")}: <strong>${esc(SUBJECT_TYPES[p.subjectType].label)}</strong>${p.subjectTypeReason ? `: ${esc(p.subjectTypeReason)}` : ""}</p>` : ""}
     <form data-form="import" data-id="${m.id}">
-      ${m.pending.chapters
-        .map(
-          (c, ci) => `<fieldset class="import-chapter">
+      ${p.chapters
+        .map((c, ci) => {
+          const into = c.existingId && chapterName(c.existingId);
+          return `<fieldset class="import-chapter">
           <div class="import-head">
-            <input type="checkbox" class="pick" checked data-change="import-chapter" data-ci="${ci}" aria-label="Include every topic in this chapter" />
-            <label class="field"><span>Chapter</span><input name="c${ci}" value="${esc(c.title)}" /></label>
+            <input type="checkbox" class="pick" ${c.topics.some((t) => t.relevance !== "supplementary") ? "checked" : ""} data-change="import-chapter" data-ci="${ci}" aria-label="Include every topic in this chapter" />
+            <label class="field"><span>Chapter${into ? ` · adds to “${esc(into)}”` : ""}</span><input name="c${ci}" value="${esc(into || c.title)}" /></label>
           </div>
           <ul>${c.topics
-            .map(
-              (t, ti) => `<li>
-              <input type="checkbox" class="pick" name="u${ci}_${ti}" checked data-change="import-topic" aria-label="Include ${esc(t.title)}" />
-              <input class="inline-input" name="t${ci}_${ti}" value="${esc(t.title)}" aria-label="Topic name" />
-              <span class="small muted">${plural(t.keyPoints.length, "key point")} · ~${t.estMinutes} min${t.pages.length ? ` · ${m.format === "pptx" ? "slides" : "p."} ${pageRange(t.pages)}` : ""}</span>
-            </li>`
-            )
+            .map((t, ti) => {
+              const merge = t.existingId && topicName(t.existingId);
+              const bits = [
+                t.relevance && t.relevance !== "core" ? `<span class="rel-tag">${RELEVANCE_LABEL[t.relevance]}</span>` : "",
+                merge ? `<span class="merge-tag">merges into “${esc(merge)}”</span>` : "",
+              ].join("");
+              const facts = [
+                plural(t.keyPoints.length, "key point"),
+                t.definitions && t.definitions.length ? plural(t.definitions.length, "definition") : "",
+                t.formulas && t.formulas.length ? plural(t.formulas.length, "formula") : "",
+                t.objectives && t.objectives.length ? plural(t.objectives.length, "goal") : "",
+                `~${t.estMinutes} min`,
+                t.pages.length ? `${unit} ${pageRange(t.pages)}` : "",
+              ].filter(Boolean);
+              return `<li>
+              <input type="checkbox" class="pick" name="u${ci}_${ti}" ${t.relevance === "supplementary" ? "" : "checked"} data-change="import-topic" aria-label="Include ${esc(t.title)}" />
+              <input class="inline-input" name="t${ci}_${ti}" value="${esc(merge || t.title)}" aria-label="Topic name" />
+              <span class="small muted">${bits}${facts.join(" · ")}</span>
+              ${t.summary ? `<span class="small import-summary">${esc(t.summary)}</span>` : ""}
+            </li>`;
+            })
             .join("")}</ul>
-        </fieldset>`
-        )
+        </fieldset>`;
+        })
         .join("")}
+      ${p.excluded && p.excluded.length ? `<details class="wl-details"><summary class="small">Left out as not learning content (${p.excluded.length})</summary><ul class="small excluded-list">${p.excluded.map((e) => `<li>${e.pages.length ? `${unit} ${pageRange(e.pages)}: ` : ""}${esc(e.what)}</li>`).join("")}</ul></details>` : ""}
+      ${p.notes ? `<p class="small muted">Note from the analysis: ${esc(p.notes)}</p>` : ""}
       <div class="row">
-        <button type="submit" data-import-submit>Add ${plural(count, "topic")} to syllabus</button>
+        <button type="submit" data-import-submit ${count ? "" : "disabled"}>${count ? `Add ${plural(count, "topic")} to syllabus` : "Nothing selected"}</button>
         <button type="button" class="btn-ghost" data-action="discard-import" data-id="${m.id}">Discard</button>
       </div>
     </form>
@@ -759,6 +918,71 @@ async function fileFingerprint(file) {
     }
   } catch (err) {}
   return `${file.name}|${file.size}|${file.lastModified}`;
+}
+
+const AI_PDF_LIMIT = 20 * 1024 * 1024; // keeps the request under the API's 32 MB limit after base64
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(",")[1] || "");
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(blob);
+  });
+}
+
+/* Time estimate for a topic found by the AI (the local analyser computes its own). */
+function aiTopicMinutes(t) {
+  const words = [...t.keyPoints, ...t.subtopics, t.summary, ...t.examples, ...t.definitions.map((d) => d.definition)].join(" ").split(/\s+/).length;
+  const base = 15 + words / 25 + t.formulas.length * 5;
+  return Math.min(90, Math.max(20, Math.round((base * DIFF_FACTOR[t.difficulty - 1]) / 5) * 5));
+}
+
+function syllabusForAI(s) {
+  const valid = new Set(s.chapters.map((c) => c.id));
+  const out = s.chapters.map((c) => ({ id: c.id, title: c.title, topics: s.topics.filter((t) => t.chapterId === c.id).map((t) => ({ id: t.id, title: t.title })) }));
+  const loose = s.topics.filter((t) => !valid.has(t.chapterId));
+  if (loose.length) out.push({ id: "none", title: "Other topics", topics: loose.map((t) => ({ id: t.id, title: t.title })) });
+  return out;
+}
+
+/* Claude organises the document. Returns { pending } for slides/notes or
+ * { questions, examStyle } for exams. Throws on any failure (caller falls back). */
+async function aiAnalyse(material, subject, pages, blob, onProgress) {
+  const hasText = pages && pages.some((p) => p.text.trim());
+  let pdf = null;
+  if (!hasText) {
+    if (material.format !== "pdf" || !blob) throw new Error("No text to analyse.");
+    if (blob.size > AI_PDF_LIMIT) throw new Error("This scanned PDF is over 20 MB: too large to send for AI reading.");
+    onProgress("Sending the scanned pages to AI…");
+    pdf = await blobToBase64(blob);
+  }
+  const unit = material.format === "pptx" ? "Slide" : material.format === "pdf" ? "Page" : "Section";
+  if (material.kind === "exam") {
+    onProgress("Reading the exam questions with AI…");
+    const r = await realmAI.analyzeExam({ subject: subject.name, fileName: material.name, topics: subject.topics.map((t) => ({ id: t.id, title: t.title })), pages: hasText ? pages : null, pdf });
+    const questions = r.questions.map((q) => ({ id: uid(), ...q, pinned: !!q.topicId }));
+    // Questions the AI could not link still get the local vocabulary match.
+    return { questions: matchQuestions(subject, questions), examStyle: r.style };
+  }
+  const r = await realmAI.analyzeDocument({ subject: subject.name, kind: material.kind, fileName: material.name, unit, syllabus: syllabusForAI(subject), pages: hasText ? pages : null, pdf }, undefined, onProgress);
+  const topicIds = new Set(subject.topics.map((t) => t.id));
+  const chapterIds = new Set(subject.chapters.map((c) => c.id));
+  return {
+    pending: {
+      ai: true,
+      summary: r.summary,
+      subjectType: r.subjectType,
+      subjectTypeReason: r.subjectTypeReason,
+      excluded: r.excluded,
+      notes: r.notes,
+      chapters: r.chapters.map((c) => ({
+        title: c.title,
+        existingId: chapterIds.has(c.existingId) ? c.existingId : "",
+        topics: c.topics.map((t) => ({ ...t, existingId: topicIds.has(t.existingId) ? t.existingId : "", estMinutes: aiTopicMinutes(t) })),
+      })),
+    },
+  };
 }
 
 /* Adds one document: subject + type come from the form, the file from the picker or a drop. */
@@ -796,7 +1020,7 @@ async function addDocument(form, file) {
     toast(`“${file.name}” is already in ${subjectById(subjectId).name} (added ${fmtAdded(here)}).`);
     return;
   }
-  if (same.length && !confirm(`“${file.name}” is already in ${subjectById(same[0].subjectId).name}. Add a copy to ${subjectById(subjectId).name} too?`)) return;
+  if (same.length && !confirm(`“${file.name}” is already in ${subjectById(subjectId).name}. Add a copy to ${subjectById(subjectId).name} too?`)) return;
 
   ui.uploadSubject = subjectId;
   ui.uploadKind = kind;
@@ -804,34 +1028,53 @@ async function addDocument(form, file) {
   ui.jobs = ui.jobs.filter((j) => j.status !== "error" || j.subjectId !== subjectId);
   ui.jobs.unshift(job);
   render();
-  try {
-    const ex = await extractFile(file, (msg) => {
-      job.message = msg;
-      renderJob(job);
-    });
-    if (!ex.pages.some((p) => p.lines.length)) throw new Error("No selectable text found. If this is a scanned document, run it through OCR first.");
-    job.message = "Analysing…";
+  const progress = (msg) => {
+    job.message = msg;
     renderJob(job);
+  };
+  try {
+    const ex = await extractFile(file, progress);
+    const hasText = ex.pages.some((p) => p.lines.length);
+    const ai = realmAI.enabled() && kind !== "reference";
+    if (!hasText && !(ai && ex.format === "pdf")) {
+      throw new Error(ex.format === "pdf" ? "No selectable text found. This looks like a scanned PDF: turn on AI in Settings to read it, or run it through OCR first." : "No text found in this document.");
+    }
+    progress("Analysing…");
     const subject = subjectById(subjectId);
     const material = { id: uid(), subjectId, kind, name: file.name, size: file.size, format: ex.format, pageCount: ex.pages.length, uploadedAt: todayStr(), addedAt: new Date().toISOString(), hash };
+    const pages = pagesToText(ex);
     let note = "";
+    let aiResult = null;
+    if (ai) {
+      try {
+        aiResult = await aiAnalyse(material, subject, pages, file, progress);
+        material.analysedBy = "ai";
+      } catch (err) {
+        console.warn("AI analysis failed", err);
+        if (!hasText) throw new Error(`AI couldn't read this scanned PDF: ${errText(err)}`);
+        note = `AI analysis didn't work (${errText(err)}), so Realm used its built-in reader. `;
+      }
+    }
     if (kind === "exam") {
-      material.questions = matchQuestions(subject, analyzeExam(ex));
-      note = material.questions.length ? `Found ${plural(material.questions.length, "question")}.` : "No questions recognised, but the document is saved.";
+      if (aiResult) {
+        material.questions = aiResult.questions;
+        material.examStyle = aiResult.examStyle;
+      } else material.questions = matchQuestions(subject, analyzeExam(ex));
+      note += material.questions.length ? `Found ${plural(material.questions.length, "question")}.` : "No questions recognised, but the document is saved.";
     } else if (kind === "reference") {
       note = "Saved as a reference for answer checking.";
     } else {
-      const outline = analyzeOutline(ex, file.name, kind);
+      const outline = aiResult ? aiResult.pending : analyzeOutline(ex, file.name, kind);
       const topics = outline.chapters.reduce((n, c) => n + c.topics.length, 0);
       if (topics) {
         material.pending = outline;
-        note = `Found ${plural(topics, "topic")}: review them before they're added.`;
+        note += `Found ${plural(topics, "topic")}: review them before they're added.`;
       } else {
         material.imported = { topics: 0, at: todayStr() };
-        note = "No study topics recognised; it's saved as study material.";
+        note += outline.notes ? outline.notes : "No study topics recognised; it's saved as study material.";
       }
     }
-    await fileStore.put({ id: material.id, blob: file, type: file.type, pages: pagesToText(ex) });
+    await fileStore.put({ id: material.id, blob: file, type: file.type, pages });
     state.materials.push(material);
     ui.jobs = ui.jobs.filter((j) => j !== job);
     if (!persist()) {
@@ -847,6 +1090,60 @@ async function addDocument(form, file) {
   }
   render();
 }
+
+/* Re-analyse a document already in the library with AI (e.g. added before AI was on). */
+async function reanalyseMaterial(id) {
+  const m = state.materials.find((x) => x.id === id);
+  const s = m && subjectById(m.subjectId);
+  if (!m || !s) return;
+  if (!realmAI.enabled()) {
+    toast("Add your Anthropic API key in Settings → AI first.");
+    return;
+  }
+  if (ui.jobs.some((j) => j.status === "working")) {
+    toast("Wait until the current document is finished.");
+    return;
+  }
+  if (m.pending && !confirm("This document already has topics waiting for review. Replace them with the AI analysis?")) return;
+  const job = { id: uid(), subjectId: s.id, name: m.name, ext: m.format, status: "working", message: "Loading the document…" };
+  ui.jobs.unshift(job);
+  render();
+  try {
+    const rec = await fileStore.get(id).catch(() => null);
+    if (!rec || (!(rec.pages || []).some((p) => p.text.trim()) && !rec.blob)) throw new Error("This document's contents aren't stored on this device.");
+    const r = await aiAnalyse(m, s, rec.pages || [], rec.blob, (msg) => {
+      job.message = msg;
+      renderJob(job);
+    });
+    m.analysedBy = "ai";
+    let note;
+    if (m.kind === "exam") {
+      const before = new Map((m.questions || []).filter((q) => q.pinned).map((q) => [normTitle(q.text).slice(0, 80), q.topicId]));
+      for (const q of r.questions) {
+        const kept = before.get(normTitle(q.text).slice(0, 80));
+        if (kept) Object.assign(q, { topicId: kept, pinned: true }); // keep the links you set by hand
+      }
+      m.questions = r.questions;
+      m.examStyle = r.examStyle;
+      note = `Found ${plural(m.questions.length, "question")} and the exam's style.`;
+    } else {
+      const n = r.pending.chapters.reduce((k, c) => k + c.topics.length, 0);
+      if (n) {
+        m.pending = r.pending;
+        note = `Found ${plural(n, "topic")}: review them at the top of this page.`;
+      } else note = r.pending.notes || "No study topics found.";
+    }
+    ui.jobs = ui.jobs.filter((j) => j !== job);
+    commit();
+    toast(`${m.name}: ${note}`);
+  } catch (err) {
+    job.status = "error";
+    job.message = `AI analysis failed: ${err && err.name === "AbortError" ? "cancelled" : errText(err)}`;
+    render();
+  }
+}
+
+const errText = (err) => (err && err.message) || "unknown error";
 
 async function previewMaterial(id) {
   const m = state.materials.find((x) => x.id === id);
@@ -884,37 +1181,79 @@ function handleImport(form) {
     return;
   }
   const fd = new FormData(form);
+  const p = m.pending;
   let added = 0;
   let merged = 0;
-  m.pending.chapters.forEach((c, ci) => {
+  const byKey = (list, key) => {
+    const seen = new Set();
+    return list.filter((x) => {
+      const k = normTitle(x[key] || "");
+      if (!k || seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  };
+  p.chapters.forEach((c, ci) => {
     const chosen = c.topics
       .map((t, ti) => (fd.get(`u${ci}_${ti}`) ? { ...t, title: String(fd.get(`t${ci}_${ti}`) || "").trim() || t.title } : null))
       .filter(Boolean);
     if (!chosen.length) return;
     const chapterTitle = String(fd.get(`c${ci}`) || "").trim() || c.title;
-    let chapter = s.chapters.find((x) => normTitle(x.title) === normTitle(chapterTitle));
+    let chapter = (c.existingId && s.chapters.find((x) => x.id === c.existingId)) || s.chapters.find((x) => normTitle(x.title) === normTitle(chapterTitle));
     if (!chapter) {
       chapter = makeChapter(chapterTitle);
       s.chapters.push(chapter);
-    }
+    } else if (normTitle(chapter.title) !== normTitle(chapterTitle)) chapter.title = chapterTitle;
     for (const t of chosen) {
       const source = { materialId: m.id, pages: t.pages };
-      const existing = s.topics.find((x) => normTitle(x.title) === normTitle(t.title));
+      const existing = (t.existingId && s.topics.find((x) => x.id === t.existingId)) || s.topics.find((x) => normTitle(x.title) === normTitle(t.title));
+      const extra = {
+        definitions: t.definitions || [],
+        formulas: t.formulas || [],
+        examples: t.examples || [],
+      };
       if (existing) {
         existing.keyPoints = dedupe([...existing.keyPoints, ...t.keyPoints]).slice(0, 20);
         existing.subtopics = dedupe([...existing.subtopics, ...t.subtopics]).slice(0, 12);
         existing.sources.push(source);
+        existing.definitions = byKey([...existing.definitions, ...extra.definitions], "term").slice(0, 20);
+        existing.formulas = byKey([...existing.formulas, ...extra.formulas], "formula").slice(0, 20);
+        existing.examples = dedupe([...existing.examples, ...extra.examples]).slice(0, 10);
+        if (!existing.summary && t.summary) existing.summary = t.summary;
+        if (t.relevance === "core") existing.relevance = "core"; // never downgrade what you already study
+        if (t.existingId && normTitle(existing.title) !== normTitle(t.title)) existing.title = t.title; // renamed in the review
+        // AI goals replace automatic ones (evidence carries over); goals you wrote are kept.
+        if (t.objectives && t.objectives.length && !existing.objectives.some((o) => o.origin === "user")) {
+          const keepAi = existing.objectives.filter((o) => o.origin === "ai");
+          replaceObjectives(existing, byKey([...keepAi, ...t.objectives], "text").slice(0, 12), "ai");
+        }
         const known = new Set(existing.cards.map((card) => card.q));
         existing.cards.push(...generateCards(existing).filter((card) => !known.has(card.q)));
         merged++;
       } else {
-        const topic = makeTopic({ title: t.title, chapterId: chapter.id, subtopics: t.subtopics, keyPoints: t.keyPoints, sources: [source], estMinutes: t.estMinutes });
+        const topic = makeTopic({
+          title: t.title,
+          chapterId: chapter.id,
+          subtopics: t.subtopics,
+          keyPoints: t.keyPoints,
+          sources: [source],
+          estMinutes: t.estMinutes,
+          difficulty: t.difficulty || 2,
+          relevance: t.relevance || "core",
+          summary: t.summary || "",
+          ...extra,
+        });
         topic.cards = generateCards(topic);
+        ensureLearning(topic, s);
+        if (t.objectives && t.objectives.length) replaceObjectives(topic, t.objectives, "ai");
         s.topics.push(topic);
         added++;
       }
     }
   });
+  if (p.subjectType && SUBJECT_TYPES[p.subjectType] && !(s.profile && s.profile.source === "user")) {
+    s.profile = { type: p.subjectType, source: "ai", reason: p.subjectTypeReason || `Recommended from the analysis of ${m.name}.` };
+  }
   m.imported = { topics: added + merged, at: todayStr() };
   delete m.pending;
   rematchSubject(s);
@@ -939,6 +1278,7 @@ async function deleteMaterial(id) {
   state.materials = state.materials.filter((x) => x.id !== id);
   for (const s of state.subjects) for (const t of s.topics) t.sources = t.sources.filter((src) => src.materialId !== id);
   await fileStore.delete(id).catch(() => {});
+  pageCache.delete(id);
   commit();
 }
 
@@ -981,11 +1321,11 @@ function viewSettings() {
 
   <section class="card" id="ai-settings">
     <div class="section-head">
-      <h2>AI feedback</h2>
+      <h2>AI</h2>
       <span class="status ${realmAI.enabled() ? "status-ok" : ""}">${realmAI.enabled() ? "On" : "Off"}</span>
     </div>
-    <p class="small">Realm can mark your answers with Claude: it explains what's right and wrong, checks photos of handwritten working step by step, and flags topics you keep struggling with so they come back sooner. It uses your own Anthropic API key.</p>
-    <p class="small">Nothing is sent until you press <strong>Check my answer</strong>. Then the question, your answer, any photo you attached and the relevant pages of that subject's documents go to Anthropic to be marked. Each check is billed to your Anthropic account: usually a few cents, more when long documents are included.</p>
+    <p class="small">With your own Anthropic API key, Realm uses Claude to organise uploaded documents into chapters, topics and goals (scanned PDFs included), analyse past exams, write lessons and worked examples from your material, set and mark the quiz after every session, mark photos of handwritten working, and write mock exams in the style of your past papers. Without a key everything still works with Realm's built-in reader, questions and self-marking.</p>
+    <p class="small">What is sent: the document, question or answer being worked on, plus the relevant pages of that subject's documents. Requests go straight from this browser to Anthropic and are billed to your Anthropic account. Results are cached on this device so the same lesson or analysis isn't paid for twice.</p>
     ${realmAI.enabled()
       ? `<div class="row"><span class="small">Key saved in this browser: <code>${esc(realmAI.key().slice(0, 10))}…${esc(realmAI.key().slice(-4))}</code></span><button type="button" class="btn-ghost btn-small" data-action="ai-remove-key">Remove key</button></div>`
       : `<form data-form="ai-key" class="ai-key-form">
@@ -993,6 +1333,7 @@ function viewSettings() {
           <button type="submit">Save key</button>
         </form>
         <p class="small muted">Create a key in the Anthropic Console (console.anthropic.com → API keys). It's stored only in this browser, is never included in backups, and you can remove it at any time.</p>`}
+    ${aiUsageHtml()}
   </section>
 
   <section class="card">
@@ -1008,7 +1349,7 @@ function viewSettings() {
 
   <section class="card">
     <h2>Your data</h2>
-    <p class="small">Everything is saved in this browser on this device. Export a backup to move to another device or browser. Backups contain your syllabus, progress and the text of your materials, but not the original files.</p>
+    <p class="small">Everything is saved in this browser on this device. Export a backup to move to another device or browser. A backup contains your syllabus, goals, progress, study history, mock exams, your documents (original files and their text) and your answers to past assessments. Your API key and cached AI results are not included.</p>
     <div class="row">
       <button class="btn-ghost" data-action="export">Export backup</button>
       <label class="btn-ghost button-like">Import backup<input type="file" accept="application/json,.json" data-change="import-backup" hidden /></label>
@@ -1017,9 +1358,48 @@ function viewSettings() {
   </section>`;
 }
 
+const AI_TASK_LABEL = { analyse: "Document analysis", "exam-analysis": "Past-exam analysis", objectives: "Learning goals", lesson: "Lessons", quiz: "Quizzes", marking: "Quiz marking", "mock-marking": "Mock-exam marking", check: "Answer checks", mock: "Mock exams", verify: "Key check" };
+
+function aiUsageHtml() {
+  const u = realmAI.usage();
+  const limit = realmAI.limit();
+  const used = limit > 0 ? Math.min(1, u.cost / limit) : 1;
+  const month = fmtDay(`${u.month}-01`, { month: "long", year: "numeric" });
+  const tasks = Object.entries(u.byTask || {}).sort((a, b) => b[1].cost - a[1].cost);
+  return `<h3>Usage and spending limit</h3>
+    ${meter(`Spent in ${month}`, used, `US$${u.cost.toFixed(2)} of US$${limit.toFixed(2)}`)}
+    <p class="small muted">${plural(u.requests, "request")} this month${u.cacheRead ? ` · ${Math.round(u.cacheRead / 1000)}k tokens reused from Anthropic's prompt cache` : ""}. Costs are estimated on this device from the token counts Anthropic returns (Claude Opus 5.5: US$4 per million input tokens, US$20 per million output tokens); your Anthropic Console shows the exact bill.</p>
+    ${tasks.length ? `<details class="wl-details"><summary class="small">By feature</summary><ul class="small usage-list">${tasks.map(([k, v]) => `<li><span>${esc(AI_TASK_LABEL[k] || k)}</span><span>${plural(v.requests, "request")} · US$${v.cost.toFixed(2)}</span></li>`).join("")}</ul></details>` : ""}
+    <form data-form="ai-limit" class="ai-key-form">
+      <label class="field field-narrow"><span>Monthly limit (US$)</span><input type="number" name="limit" min="0" max="1000" step="0.5" value="${limit}" /></label>
+      <button type="submit" class="btn-ghost">Save limit</button>
+    </form>
+    <p class="small muted">When the limit is reached, AI requests stop until next month and Realm carries on without AI. Set it to 0 to switch AI off without removing your key.</p>
+    <div class="row"><button type="button" class="btn-ghost btn-small" data-action="ai-clear-cache">Clear saved AI results</button><span class="small muted">Lessons, analyses and goals are kept on this device to avoid paying for them twice.</span></div>`;
+}
+
+/* Data URL <-> Blob for backups that include the original files. */
+const blobToDataUrl = (blob) =>
+  new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result));
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(blob);
+  });
+async function dataUrlToBlob(url) {
+  return (await fetch(url)).blob();
+}
+
 async function exportBackup() {
-  const files = (await fileStore.getAll().catch(() => [])).map((f) => ({ id: f.id, type: f.type, pages: f.pages }));
-  const blob = new Blob([JSON.stringify({ app: "realm", version: STATE_VERSION, exportedAt: new Date().toISOString(), state, files })], { type: "application/json" });
+  toast("Preparing your backup…");
+  const files = [];
+  for (const f of await fileStore.getAll().catch(() => [])) {
+    let data = null;
+    if (f.blob) data = await blobToDataUrl(f.blob).catch(() => null);
+    files.push({ id: f.id, type: f.type, pages: f.pages, data });
+  }
+  const vaultEntries = (await vault.all().catch(() => [])).filter((r) => !r.key.startsWith("aicache:"));
+  const blob = new Blob([JSON.stringify({ app: "realm", version: STATE_VERSION, exportedAt: new Date().toISOString(), state, files, vault: vaultEntries })], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = `realm-backup-${todayStr()}.json`;
@@ -1027,462 +1407,42 @@ async function exportBackup() {
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
 
+/* Restores v1–v3 backups: older ones simply have no original files or vault entries. */
 async function importBackup(file) {
+  let data;
   try {
-    const data = JSON.parse(await file.text());
+    data = JSON.parse(await file.text());
     if (data.app !== "realm" || !data.state) throw new Error("not a backup");
-    if (!confirm("Replace all current data with this backup?")) return;
-    state = normalizeState(data.state);
-    await fileStore.clear();
-    for (const f of data.files || []) await fileStore.put({ id: f.id, type: f.type, pages: f.pages });
-    ui.subjectId = null;
-    commit();
-    toast("Backup restored.");
   } catch (err) {
     toast("That file isn't a valid Realm backup.");
-  }
-}
-
-/* ---------- Study sessions ---------- */
-
-function examQuestionsFor(subject, topicId) {
-  const out = [];
-  for (const m of state.materials) {
-    if (m.subjectId !== subject.id || m.kind !== "exam" || !m.questions) continue;
-    for (const q of m.questions) if (q.topicId === topicId) out.push({ q, source: m.name });
-  }
-  return out;
-}
-
-function topicAnswerGuide(topic) {
-  const pts = (topic.keyPoints.length ? topic.keyPoints : topic.subtopics).slice(0, 6);
-  return pts.length ? pts.join("\n") : "Check your answer against your notes and slides for this topic.";
-}
-
-function pickTopicQuestions(subject, topic, count, isReview) {
-  const pool = topic.cards.filter((c) => !(isReview && c.type === "recall"));
-  if (isReview) pool.sort((a, b) => (a.lastGrade ?? 0) - (b.lastGrade ?? 0));
-  const items = pool.map((c) => ({ q: c.q, a: c.a, kind: c.type, cardId: c.id, topicId: topic.id }));
-  const exam = examQuestionsFor(subject, topic.id)
-    .slice(0, isReview ? 2 : 1)
-    .map(({ q, source }) => ({ q: q.text, a: topicAnswerGuide(topic), kind: "exam", marks: q.marks || null, topicId: topic.id, source }));
-  return [...exam, ...items].slice(0, count);
-}
-
-function practiceQuestions(subject, count, includeNew, topicIds = null) {
-  const today = todayStr();
-  const pool = [];
-  for (const m of state.materials) {
-    if (m.subjectId !== subject.id || m.kind !== "exam" || !m.questions) continue;
-    for (const q of m.questions) {
-      if (topicIds && !topicIds.has(q.topicId)) continue;
-      const t = q.topicId && subject.topics.find((x) => x.id === q.topicId);
-      pool.push({ q: q.text, a: t ? topicAnswerGuide(t) : "Check your answer against your notes and slides.", kind: "exam", marks: q.marks || null, topicId: t ? t.id : null, source: m.name, weight: 4 + (t ? topicPriority(t, today, subject.examDate, hitsOf(t.id).count) : 0) });
-    }
-  }
-  for (const t of subject.topics) {
-    if (topicIds && !topicIds.has(t.id)) continue;
-    if (t.status === "new" && !includeNew) continue;
-    const w = topicPriority(t, today, subject.examDate, hitsOf(t.id).count);
-    for (const c of t.cards) pool.push({ q: c.q, a: c.a, kind: c.type, cardId: c.id, topicId: t.id, weight: w });
-  }
-  // Weighted sampling without replacement, spreading questions across topics.
-  const out = [];
-  while (out.length < count && pool.length) {
-    const total = pool.reduce((n, x) => n + Math.max(0.1, x.weight), 0);
-    let r = Math.random() * total;
-    let i = 0;
-    while (i < pool.length - 1 && (r -= Math.max(0.1, pool[i].weight)) > 0) i++;
-    const [pick] = pool.splice(i, 1);
-    out.push(pick);
-    for (const x of pool) if (x.topicId && x.topicId === pick.topicId) x.weight /= 2;
-  }
-  return out;
-}
-
-function startSession(task) {
-  const subject = subjectById(task.subjectId);
-  if (!subject) return;
-  const topic = task.topicId ? subject.topics.find((t) => t.id === task.topicId) : null;
-  if (task.topicId && !topic) return;
-  const s = { task, subject, topic, step: "test", cards: [], idx: 0, revealed: false, grades: [], startedAt: Date.now(), recall: "", recallShown: false, answer: "", image: null, feedback: null, checking: null, aiError: "", checked: [] };
-  if (task.type === "learn") {
-    s.step = "study";
-    s.cards = pickTopicQuestions(subject, topic, 4, false);
-  } else if (task.type === "review" || task.type === "final") {
-    s.step = "recall";
-    s.cards = pickTopicQuestions(subject, topic, task.type === "final" ? 3 : 4, true);
-  } else if (task.topicIds) {
-    s.cards = practiceQuestions(subject, 12, true, new Set(task.topicIds));
-  } else {
-    s.cards = practiceQuestions(subject, task.type === "mock" ? 15 : 8, task.type === "mock");
-  }
-  ui.session = s;
-  renderSession();
-  if (!sessionEl.open) sessionEl.showModal();
-  // showModal() focuses the first button (close); move focus to the step's main action.
-  const focus = sessionEl.querySelector("[data-autofocus]");
-  if (focus) focus.focus();
-  clearInterval(startSession.timer);
-  startSession.timer = setInterval(updateTimer, 1000);
-  updateTimer();
-}
-
-function updateTimer() {
-  const el = document.getElementById("session-timer");
-  if (!el || !ui.session) return;
-  const sec = Math.floor((Date.now() - ui.session.startedAt) / 1000);
-  if (ui.session.task.type === "mock") {
-    const left = ui.session.task.minutes * 60 - sec;
-    el.textContent = left >= 0 ? `${mmss(left)} left` : `${mmss(-left)} over`;
-  } else el.textContent = mmss(sec);
-}
-
-function sessionSteps(s) {
-  const steps = s.task.type === "learn" ? ["study", "test", "rate"] : s.task.type === "review" || s.task.type === "final" ? ["recall", "test", "rate"] : ["test", "summary"];
-  const names = { study: "Study", recall: "Recall", test: "Self-test", rate: "Rate", summary: "Results" };
-  const at = steps.indexOf(s.step);
-  return `<ol class="steps-bar">${steps.map((st, i) => `<li class="${i < at ? "is-done" : i === at ? "is-current" : ""}" ${i === at ? 'aria-current="step"' : ""}>${names[st]}</li>`).join("")}</ol>`;
-}
-
-function sourcesHtml(topic) {
-  return topic.sources
-    .map((src) => {
-      const m = state.materials.find((x) => x.id === src.materialId);
-      if (!m) return "";
-      const range = pageRange(src.pages);
-      return `<details class="source" data-material="${m.id}" data-pages="${(src.pages || []).join(",")}">
-        <summary>From ${esc(m.name)}${range ? ` · ${m.format === "pptx" ? "slides" : "p."} ${range}` : ""}</summary>
-        <div class="source-text">Loading…</div>
-        <button class="btn-ghost btn-small" data-action="open-file" data-id="${m.id}" data-page="${(src.pages || [])[0] || ""}">Open original</button>
-      </details>`;
-    })
-    .join("");
-}
-
-function renderSession() {
-  const s = ui.session;
-  const { task, subject, topic } = s;
-  const chapter = topic && subject.chapters.find((c) => c.id === topic.chapterId);
-  let body = "";
-
-  if (s.step === "study") {
-    body = `<p class="hint">Read actively: for each point, ask yourself <em>why</em> it's true and how it connects to what you already know. Then put your notes away and test yourself.</p>
-      ${topic.subtopics.length ? `<h3>Subtopics</h3><ul class="chip-list">${topic.subtopics.map((x) => `<li class="chip-plain">${esc(x)}</li>`).join("")}</ul>` : ""}
-      <h3>Key points</h3>
-      ${topic.keyPoints.length ? `<ul class="points">${topic.keyPoints.map((p) => `<li>${esc(p)}</li>`).join("")}</ul>` : `<p>No key points were extracted for this topic. Study it from your material, then add key points via <em>Edit</em> for better questions.</p>`}
-      ${sourcesHtml(topic)}
-      <div class="session-actions"><button data-action="sess-next" data-autofocus>I've studied it, test me</button></div>`;
-  } else if (s.step === "recall") {
-    body = `<p class="hint">Without looking at your notes, write down or say out loud everything you remember about this topic. Pulling it from memory is what makes it stick.</p>
-      <textarea id="recall-box" rows="6" placeholder="What do you remember?" aria-label="What you remember">${esc(s.recall)}</textarea>
-      ${s.recallShown
-        ? `<h3>Compare with the key points</h3>${topic.keyPoints.length || topic.subtopics.length ? `<ul class="points">${(topic.keyPoints.length ? topic.keyPoints : topic.subtopics).map((p) => `<li>${esc(p)}</li>`).join("")}</ul>` : `<p>No key points stored. Compare with your material:</p>`}${sourcesHtml(topic)}
-           <div class="session-actions"><button data-action="sess-next" data-autofocus>Continue to questions</button></div>`
-        : `<div class="session-actions"><button data-action="sess-show-recall" data-autofocus>Compare with key points</button></div>`}`;
-  } else if (s.step === "test") {
-    const card = s.cards[s.idx];
-    if (!card) {
-      body = `<p>${s.task.type === "practice" || s.task.type === "mock" ? "No questions available yet. Study some topics or upload past exams first." : "No questions for this topic yet. Add key points or your own questions via Edit."}</p>
-        <div class="session-actions"><button data-action="sess-skip-test" data-autofocus>Continue</button></div>`;
-    } else {
-      const cardTopic = card.topicId && card.topicId !== (topic && topic.id) ? subject.topics.find((t) => t.id === card.topicId) : null;
-      body = `<p class="small muted">Question ${s.idx + 1} of ${s.cards.length}${card.kind === "exam" ? ` · past exam${card.source ? `: ${esc(card.source)}` : ""}` : ""}${card.marks ? ` · ${card.marks} marks` : ""}${cardTopic ? ` · ${esc(cardTopic.title)}` : ""}</p>
-        <div class="flashcard">
-          <p class="q">${esc(card.q)}</p>
-          ${s.revealed ? revealedHtml(s, card) : answerFormHtml(s)}
-        </div>`;
-    }
-  } else if (s.step === "rate") {
-    const graded = s.grades.map((x) => x.g);
-    const suggested = graded.length ? Math.max(1, Math.min(4, Math.round(graded.reduce((a, b) => a + b, 0) / graded.length))) : 3;
-    body = `<p>How well do you know <strong>${esc(topic.title)}</strong> now?${graded.length ? ` Based on your answers we suggest <strong>${GRADE_LABEL[suggested]}</strong>.` : ""}</p>
-      <div class="rate-grid">${[1, 2, 3, 4]
-        .map((g) => {
-          const next = nextSrs(topic.srs, g, todayStr(), subject.examDate);
-          return `<button class="rate ${GRADE_CLASS[g]}${g === suggested ? " is-suggested" : ""}" data-action="sess-finish" data-grade="${g}" ${g === suggested ? "data-autofocus" : ""}>
-            <strong>${GRADE_LABEL[g]}</strong><small>${RATE_HINT[g]}</small><small>next review ${relDay(next.due)}</small>
-          </button>`;
-        })
-        .join("")}</div>`;
-  } else if (s.step === "summary") {
-    const n = s.grades.length;
-    const good = s.grades.filter((x) => x.g >= 3).length;
-    const weak = new Map();
-    for (const { g, item } of s.grades) if (g <= 2 && item.topicId) weak.set(item.topicId, (weak.get(item.topicId) || 0) + 1);
-    const checked = s.checked.length;
-    const right = s.checked.filter((r) => r === "correct").length;
-    body = `<p class="score"><strong>${n ? Math.round((good / n) * 100) : 0}%</strong> answered well (${good} of ${n}).</p>
-      ${checked ? `<p class="small">Realm checked ${plural(checked, "answer")}: ${right} correct, ${s.checked.filter((r) => r === "partially_correct").length} partially correct, ${s.checked.filter((r) => r === "incorrect").length} incorrect.</p>` : ""}
-      ${weak.size ? `<h3>Needs more work</h3><ul class="points">${[...weak.keys()].map((id) => `<li>${esc((subject.topics.find((t) => t.id === id) || {}).title || "")}</li>`).join("")}</ul><p class="small">Topics you've already studied come back for review sooner; the others stay in your learning plan.</p>` : n ? `<p>Strong result: nothing flagged for extra review.</p>` : ""}
-      <div class="session-actions"><button data-action="sess-finish-practice" data-autofocus>Finish</button></div>`;
-  }
-
-  sessionEl.innerHTML = `<header class="session-head">
-      <div>
-        <div class="task-meta"><span class="chip chip-${task.type}">${TASK_LABEL[task.type]}</span><span>${esc(subject.name)}${chapter ? ` · ${esc(chapter.title)}` : ""}</span></div>
-        <h2 id="session-title">${esc(topic ? topic.title : taskTitle(task))}</h2>
-        ${task.topicIds ? `<p class="small muted covers">Covers ${task.topicIds.map((id) => (subject.topics.find((t) => t.id === id) || {}).title).filter(Boolean).map(esc).join(", ")}</p>` : ""}
-      </div>
-      <div class="session-side">
-        <span class="timer" id="session-timer" aria-label="Session time"></span>
-        <button class="btn-delete" data-action="close-session" aria-label="Close session">✕</button>
-      </div>
-    </header>
-    ${sessionSteps(s)}
-    <div class="session-body">${body}</div>`;
-  updateTimer();
-  const focus = sessionEl.querySelector("[data-autofocus]");
-  if (focus) focus.focus();
-}
-
-/* ---------- Answer checking (AI) ---------- */
-
-function answerFormHtml(s) {
-  const ai = realmAI.enabled();
-  const busy = !!s.checking;
-  return `<label class="field answer-field"><span>Your answer</span>
-      <textarea id="answer-box" rows="4" placeholder="${ai ? "Type your answer or final result" : "Your answer (optional, but writing it helps)"}" ${busy ? "readonly" : ""}>${esc(s.answer)}</textarea>
-    </label>
-    <div class="attach">
-      ${s.image
-        ? `<figure class="attach-preview"><img src="${s.image.dataUrl}" alt="Photo of your working" /><figcaption class="small">${esc(s.image.name || "Photo of your working")}${busy ? "" : ` · <button type="button" class="btn-text" data-action="sess-remove-image">Remove</button>`}</figcaption></figure>`
-        : `<label class="btn-ghost btn-small button-like attach-btn">Add a photo of your working<input type="file" accept="image/*" data-change="sess-image" hidden /></label>
-           <span class="small muted">Optional. For calculations, Realm then checks every step.</span>`}
-    </div>
-    ${s.aiError ? `<div class="notice notice-warn" role="alert"><span>${esc(s.aiError)}</span></div>` : ""}
-    ${busy
-      ? `<div class="ai-loading" role="status"><span class="spinner" aria-hidden="true"></span><span>Checking your ${s.image ? "working and answer" : "answer"} against your course material…</span><button type="button" class="btn-text" data-action="sess-cancel-check">Cancel</button></div>`
-      : `<div class="session-actions">
-          ${ai
-            ? `<button data-action="sess-check" data-autofocus>Check my answer</button><button class="btn-ghost" data-action="sess-reveal">Show the answer</button>`
-            : `<button data-action="sess-reveal" data-autofocus>Show answer</button><span class="small muted">Want your answers marked and explained? <a href="#settings" data-action="ai-setup">Turn on AI feedback</a>.</span>`}
-        </div>`}`;
-}
-
-function revealedHtml(s, card) {
-  const suggested = s.feedback ? RESULT_GRADE[s.feedback.result] : null;
-  return `${s.answer || s.image ? `<div class="your-answer"><span class="small muted">Your answer</span>${s.answer ? `<p>${esc(s.answer)}</p>` : ""}${s.image ? `<img class="your-working" src="${s.image.dataUrl}" alt="Photo of your working" />` : ""}</div>` : ""}
-    ${s.feedback ? feedbackHtml(s.feedback, s.feedbackSources) : ""}
-    <div class="answer"><span class="small muted">${card.kind === "exam" ? "Your notes to mark against" : "Reference answer"}</span>${formatAnswer(card.a)}</div>
-    <p class="small">${s.feedback ? `How well did you know it? Based on the feedback, Realm suggests <strong>${GRADE_LABEL[suggested]}</strong>.` : "How well did you know it?"}</p>
-    <div class="review-btns">${[1, 2, 3, 4].map((g) => `<button class="${GRADE_CLASS[g]}${g === suggested ? " is-suggested" : ""}" data-action="sess-grade" data-grade="${g}" ${g === (suggested || 3) ? "data-autofocus" : ""}>${GRADE_LABEL[g]} <kbd>${g}</kbd></button>`).join("")}</div>`;
-}
-
-const fbList = (items, tag = "ul") => `<${tag}>${items.map((x) => `<li>${esc(x)}</li>`).join("")}</${tag}>`;
-const STEP_MARK = { correct: "✓", error: "✗", unclear: "?" };
-
-function feedbackHtml(fb, sources) {
-  return `<section class="feedback fb-${fb.result}" aria-label="Feedback on your answer">
-    <header class="fb-head">
-      <span class="fb-result">${RESULT_LABEL[fb.result]}</span>
-      <span class="fb-score">${fb.score}<small>/100</small></span>
-    </header>
-    ${fb.summary ? `<p class="fb-summary">${esc(fb.summary)}</p>` : ""}
-    ${fb.working_note ? `<p class="fb-note">${esc(fb.working_note)}</p>` : ""}
-    ${fb.did_well.length ? `<div class="fb-block"><h4>What you did correctly</h4>${fbList(fb.did_well)}</div>` : ""}
-    ${fb.mistakes.length ? `<div class="fb-block"><h4>Where you made a mistake</h4><ol class="fb-mistakes">${fb.mistakes
-      .map((m) => `<li>
-        ${m.where ? `<p class="fb-where">${esc(m.where)}</p>` : ""}
-        <p>${esc(m.what)}</p>
-        ${m.why ? `<p class="fb-why"><span>Why it happened</span>${esc(m.why)}</p>` : ""}
-        ${m.fix ? `<p class="fb-fix"><span>How to fix it</span>${esc(m.fix)}</p>` : ""}
-      </li>`)
-      .join("")}</ol></div>` : ""}
-    ${fb.working_steps.length ? `<div class="fb-block"><h4>Your working, step by step</h4><ol class="fb-steps">${fb.working_steps
-      .map((st) => `<li class="st-${st.status}"><span class="st-mark" aria-label="${st.status}">${STEP_MARK[st.status]}</span><div><p class="st-step">${esc(st.step)}</p>${st.comment ? `<p class="small">${esc(st.comment)}</p>` : ""}</div></li>`)
-      .join("")}</ol>
-      ${fb.working_transcription ? `<details class="fb-read"><summary class="small">What Realm read from your photo</summary><pre>${esc(fb.working_transcription)}</pre></details>` : ""}</div>` : ""}
-    ${fb.explanation.length ? `<div class="fb-block"><h4>Step-by-step explanation</h4>${fbList(fb.explanation, "ol")}</div>` : ""}
-    ${fb.model_solution ? `<div class="fb-block"><h4>Correct solution</h4><div class="fb-solution">${esc(fb.model_solution)}</div></div>` : ""}
-    ${fb.remember.length ? `<div class="fb-block fb-remember"><h4>Remember next time</h4>${fbList(fb.remember)}</div>` : ""}
-    ${sources && sources.length ? `<p class="small muted fb-sources">Checked against ${sources.map(esc).join(" · ")}</p>` : ""}
-  </section>`;
-}
-
-/* Course material sent with a check: the topic's own pages first, then the
- * subject's formula sheets / reference documents, up to AI_MATERIAL_CHARS. */
-async function materialContext(subject, topic) {
-  const out = [];
-  let used = 0;
-  const add = (label, text) => {
-    const t = String(text || "").trim();
-    if (!t || used >= AI_MATERIAL_CHARS) return;
-    const room = AI_MATERIAL_CHARS - used;
-    const clipped = t.length > room ? `${t.slice(0, room)}\n[…excerpt shortened]` : t;
-    out.push({ label, text: clipped });
-    used += clipped.length;
-  };
-  if (topic) {
-    for (const src of topic.sources) {
-      const m = state.materials.find((x) => x.id === src.materialId);
-      const rec = m && (await fileStore.get(m.id).catch(() => null));
-      if (!rec || !rec.pages) continue;
-      const pages = src.pages && src.pages.length ? rec.pages.filter((p) => src.pages.includes(p.n)) : rec.pages.slice(0, 6);
-      const range = pageRange(src.pages || []);
-      add(`${m.name}${range ? ` (${m.format === "pptx" ? "slides" : "p."} ${range})` : ""}`, pages.map((p) => p.text).join("\n\n"));
-    }
-  }
-  for (const m of state.materials.filter((x) => x.subjectId === subject.id && x.kind === "reference")) {
-    const rec = await fileStore.get(m.id).catch(() => null);
-    if (rec && rec.pages) add(m.name, rec.pages.map((p) => p.text).join("\n\n"));
-  }
-  return out;
-}
-
-async function checkAnswer() {
-  const s = ui.session;
-  const card = s && s.cards[s.idx];
-  if (!card || s.checking) return;
-  if (!s.answer.trim() && !s.image) {
-    toast("Write your answer or add a photo of your working first.");
-    const box = document.getElementById("answer-box");
-    if (box) box.focus();
     return;
   }
-  const topic = card.topicId ? s.subject.topics.find((t) => t.id === card.topicId) : s.topic;
-  const chapter = topic && s.subject.chapters.find((c) => c.id === topic.chapterId);
-  const controller = new AbortController();
-  s.checking = controller;
-  s.aiError = "";
-  renderSession();
+  if (!confirm("Replace all current data with this backup?")) return;
   try {
-    const materials = await materialContext(s.subject, topic);
-    const fb = await realmAI.evaluate(
-      {
-        subject: s.subject.name,
-        chapter: chapter ? chapter.title : "",
-        topic: topic ? topic.title : "",
-        question: card.q,
-        reference: card.a,
-        kind: card.kind,
-        marks: card.marks,
-        answer: s.answer,
-        image: s.image ? { media_type: s.image.media_type, data: s.image.data } : null,
-        materials,
-        keyPoints: topic ? topic.keyPoints.slice(0, 20) : [],
-        priorGaps: topic ? [...new Set((topic.ai || []).flatMap((e) => e.gaps || []))].slice(-12) : [],
-      },
-      controller.signal
-    );
-    if (ui.session !== s) return;
-    s.feedback = fb;
-    s.feedbackSources = materials.map((m) => m.label);
-    s.revealed = true;
-    s.checked.push(fb.result);
-    if (topic) recordCheck(topic, card, fb);
+    const next = normalizeState(data.state);
+    const files = [];
+    for (const f of data.files || []) {
+      const rec = { id: f.id, type: f.type, pages: f.pages };
+      if (f.data) rec.blob = await dataUrlToBlob(f.data).catch(() => null);
+      if (!rec.blob) delete rec.blob;
+      files.push(rec);
+    }
+    await fileStore.clear();
+    for (const rec of files) await fileStore.put(rec);
+    await vault.clear().catch(() => {});
+    for (const r of data.vault || []) if (r && typeof r.key === "string" && !r.key.startsWith("aicache:")) await vault.set(r.key, r.value);
+    pageCache.clear();
+    state = next;
+    ui.subjectId = null;
+    commit();
+    toast(next.migratedFrom ? "Backup restored and upgraded to the new learning system." : "Backup restored.");
   } catch (err) {
-    if (ui.session !== s || err.cancelled) return;
-    s.aiError = err.message;
-  } finally {
-    if (ui.session === s) {
-      s.checking = null;
-      renderSession();
-    }
+    console.error(err);
+    toast("The backup couldn't be restored completely. Export a backup of the current data before trying again.");
   }
 }
 
-/* Logs a checked answer on its topic and tells the student when a knowledge
- * gap is newly detected (the planner then brings the topic back sooner). */
-function recordCheck(topic, card, fb) {
-  const before = !!knowledgeGap(topic);
-  topic.ai = [...(topic.ai || []), { date: todayStr(), result: fb.result, score: fb.score, gaps: fb.gaps, q: card.q.slice(0, 140) }].slice(-30);
-  persist();
-  const gap = knowledgeGap(topic);
-  if (gap && !before) toast(`Realm flagged a knowledge gap in “${topic.title}”${gap.concepts.length ? `: ${gap.concepts.join(", ")}` : ""}. It will come back sooner in your plan.`);
-  else if (!gap && before) toast(`Nice: “${topic.title}” is no longer flagged as a knowledge gap.`);
-}
-
-/* Practice on chosen topics (from the syllabus selection or a flagged gap). */
-function startTopicPractice(subjectId, ids) {
-  const subject = subjectById(subjectId);
-  if (!subject) return;
-  const topics = subject.topics.filter((t) => ids.includes(t.id));
-  if (!topics.length) return;
-  const pool = poolFor(subject, new Set(topics.map((t) => t.id)));
-  if (!pool.total) {
-    toast("There are no questions for these topics yet. Add key points or your own questions via Edit.");
-    return;
-  }
-  startSession({
-    key: `custom:${uid()}`,
-    type: "practice",
-    subjectId,
-    topicIds: topics.map((t) => t.id),
-    title: topics.length === 1 ? `Practice: ${topics[0].title}` : `Practice: ${plural(topics.length, "topic")}`,
-    minutes: Math.min(12, pool.total) * 3,
-  });
-}
-
-function logTask(task, grade) {
-  state.log.push({ date: todayStr(), key: task.key, type: task.type, subjectId: task.subjectId, topicId: task.topicId || null, minutes: task.minutes, grade: grade ?? null, ...(task.title ? { title: task.title } : {}) });
-}
-
-function closeSession() {
-  clearInterval(startSession.timer);
-  if (ui.session && ui.session.checking) ui.session.checking.abort();
-  ui.session = null;
-  if (sessionEl.open) sessionEl.close();
-}
-
-function finishTopicSession(grade) {
-  const s = ui.session;
-  applyReview(s.topic, grade, todayStr(), s.subject.examDate);
-  logTask(s.task, grade);
-  closeSession();
-  commit();
-  toast(`Saved. Next review of “${s.topic.title}”: ${relDay(s.topic.srs.due)}.`);
-}
-
-function finishPractice() {
-  const s = ui.session;
-  const today = todayStr();
-  const worst = new Map();
-  for (const { g, item } of s.grades) if (item.topicId) worst.set(item.topicId, Math.min(worst.get(item.topicId) ?? 4, g));
-  // Practice feeds back into spaced repetition: weak answers bring a topic back sooner,
-  // and a good answer counts as the review for topics that were due soon anyway.
-  for (const [id, g] of worst) {
-    const t = s.subject.topics.find((x) => x.id === id);
-    if (!t || t.status === "new") continue;
-    const dueSoon = t.srs.due && daysBetween(today, t.srs.due) <= 2;
-    if (g <= 2 || dueSoon) applyReview(t, g, today, s.subject.examDate);
-  }
-  const avg = s.grades.length ? s.grades.reduce((n, x) => n + x.g, 0) / s.grades.length : null;
-  logTask(s.task, avg);
-  closeSession();
-  commit();
-  toast("Practice saved. Your plan has been updated.");
-}
-
-function studyTopicNow(topicId) {
-  const { subject, topic } = findTopic(topicId);
-  if (!topic) return;
-  const type = topic.status === "new" ? "learn" : "review";
-  const planned = (plan.byTopic.get(topicId) || []).find((t) => t.type === type);
-  startSession(
-    planned || {
-      key: type === "learn" ? `learn:${topic.id}` : `review:${topic.id}:${todayStr()}`,
-      type,
-      subjectId: subject.id,
-      topicId,
-      minutes: type === "learn" ? learnMinutes(topic) : reviewMinutes(topic),
-    }
-  );
-}
-
-async function loadSource(details) {
-  const box = details.querySelector(".source-text");
-  if (!box || details.dataset.loaded) return;
-  details.dataset.loaded = "1";
-  const rec = await fileStore.get(details.dataset.material).catch(() => null);
-  if (!rec) {
-    box.textContent = "The text of this file isn't available on this device.";
-    return;
-  }
-  const pages = details.dataset.pages ? details.dataset.pages.split(",").map(Number) : [];
-  const chosen = pages.length ? rec.pages.filter((p) => pages.includes(p.n)) : rec.pages.slice(0, 3);
-  box.innerHTML = chosen.map((p) => `<div class="source-page"><span class="small muted">${rec.type === "application/pdf" ? "Page" : "Section"} ${p.n}</span><p>${esc(p.text).replace(/\n/g, "<br>")}</p></div>`).join("") || "No text found.";
-}
+/* Study sessions: session.js · retrieval and assessments: assess.js · mock exams: mock.js */
 
 /* ---------- Edit topic ---------- */
 
@@ -1498,7 +1458,16 @@ function editTopic(topicId) {
       <label class="field"><span>First study time (min)</span><input type="number" name="est" min="5" max="240" step="5" value="${topic.estMinutes}" /></label>
       <label class="field"><span>Difficulty</span><select name="difficulty">${[1, 2, 3].map((d) => `<option value="${d}" ${topic.difficulty === d ? "selected" : ""}>${DIFFICULTY_LABEL[d]}</option>`).join("")}</select></label>
     </div>
+    <div class="field-row">
+      <label class="field"><span>Importance</span><select name="relevance">${[["core", "Core: examined content"], ["supporting", "Supporting"], ["supplementary", "Supplementary: optional"]].map(([k, v]) => `<option value="${k}" ${topic.relevance === k ? "selected" : ""}>${v}</option>`).join("")}</select></label>
+    </div>
+    <label class="field"><span>Subtopics, one per line</span><textarea name="subtopics" rows="3">${esc(topic.subtopics.join("\n"))}</textarea></label>
     <label class="field"><span>Key points, one per line (used for study sessions and questions)</span><textarea name="keyPoints" rows="7">${esc(topic.keyPoints.join("\n"))}</textarea></label>
+    <fieldset class="goal-edit">
+      <legend>Learning goals, one per line</legend>
+      <p class="small muted">Each session is built around these goals and the quiz afterwards tests them. Goals you keep keep their results; new or reworded goals start untested.</p>
+      ${OBJECTIVE_KINDS.map((k) => `<label class="field"><span><span class="stage-chip stage-${KIND_STAGE[k]}">${STAGE_LABEL[KIND_STAGE[k]]}</span> ${KIND_LABEL_OBJ[k]}</span><textarea name="obj-${k}" rows="2">${esc(topic.objectives.filter((o) => o.kind === k).map((o) => o.text).join("\n"))}</textarea></label>`).join("")}
+    </fieldset>
     <label class="field"><span>Your own questions, one per line as <code>question :: answer</code></span><textarea name="custom" rows="4" placeholder="What is the time complexity of merge sort? :: O(n log n)">${esc(custom)}</textarea></label>
     <div class="row"><button type="submit">Save</button><button type="button" class="btn-ghost" data-action="close-form">Cancel</button></div>
   </form>`;
@@ -1514,6 +1483,9 @@ function saveTopic(form) {
   topic.estMinutes = Math.max(5, Number(fd.get("est")) || topic.estMinutes);
   topic.difficulty = Number(fd.get("difficulty")) || 2;
   topic.keyPoints = String(fd.get("keyPoints")).split("\n").map((l) => l.trim()).filter(Boolean);
+  topic.subtopics = dedupe(String(fd.get("subtopics") || "").split("\n").map((l) => l.trim()).filter(Boolean)).slice(0, 20);
+  if (["core", "supporting", "supplementary"].includes(fd.get("relevance"))) topic.relevance = fd.get("relevance");
+  saveObjectives(topic, subject, fd);
   const previous = new Map(topic.cards.map((c) => [c.q, c]));
   const custom = String(fd.get("custom"))
     .split("\n")
@@ -1524,6 +1496,23 @@ function saveTopic(form) {
   rematchSubject(subject);
   formEl.close();
   commit();
+}
+
+/* Goals edited by hand: unchanged lines keep their evidence and origin; a stage
+ * left with no goals gets automatic ones again so it can still be assessed. */
+function saveObjectives(topic, subject, fd) {
+  const old = new Map(topic.objectives.map((o) => [`${o.kind}|${normTitle(o.text)}`, o]));
+  const next = [];
+  for (const kind of OBJECTIVE_KINDS) {
+    const lines = dedupe(String(fd.get(`obj-${kind}`) || "").split("\n").map((l) => l.trim()).filter(Boolean)).slice(0, 8);
+    for (const text of lines) next.push(old.get(`${kind}|${normTitle(text)}`) || makeObjective(text, kind, "user"));
+  }
+  for (const stage of STAGES) {
+    if (next.some((o) => KIND_STAGE[o.kind] === stage)) continue;
+    next.push(...autoObjectives(topic, subject).filter((o) => KIND_STAGE[o.kind] === stage));
+  }
+  topic.objectives = next;
+  for (const k of [...state.subSelection[topic.id] || []]) if (!topic.subtopics.includes(k)) state.subSelection[topic.id] = state.subSelection[topic.id].filter((x) => x !== k);
 }
 
 /* ---------- Events ---------- */
@@ -1580,6 +1569,20 @@ const actions = {
     commit();
   },
   "study-topic": (el) => studyTopicNow(el.dataset.id),
+  "dismiss-upgrade": () => {
+    state.migratedFrom = null;
+    commit();
+  },
+  "apply-schedule": (el) => {
+    const s = subjectById(el.dataset.subject);
+    if (!s) return;
+    const e = subjectEstimate(s, state, examIndex, plan.today);
+    if (!e.schedule) return;
+    const before = state.settings.weekdayMinutes.slice();
+    state.settings.weekdayMinutes = e.schedule.slice();
+    commit();
+    toast(`Weekly study time updated (was ${fmtHours(before.reduce((a, b) => a + Number(b || 0), 0))}, now ${fmtHours(e.schedule.reduce((a, b) => a + b, 0))} a week). Change it any time in Settings.`);
+  },
   "toggle-chapter": (el) => {
     const key = el.dataset.key;
     if (ui.collapsed.has(key)) ui.collapsed.delete(key);
@@ -1611,6 +1614,7 @@ const actions = {
     render();
   },
   "preview-doc": (el) => previewMaterial(el.dataset.id),
+  "ai-analyse-doc": (el) => reanalyseMaterial(el.dataset.id),
   "ai-setup": (el, e) => {
     e.preventDefault();
     closeSession();
@@ -1619,6 +1623,10 @@ const actions = {
       const card = document.getElementById("ai-settings");
       if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
     });
+  },
+  "ai-clear-cache": async () => {
+    await vault.delPrefix("aicache:").catch(() => {});
+    toast("Saved AI results cleared. They'll be fetched again when needed.");
   },
   "ai-remove-key": () => {
     realmAI.setKey("");
@@ -1668,67 +1676,13 @@ const actions = {
     localStorage.removeItem(STORE_KEY);
     localStorage.removeItem(LEGACY_KEY);
     await fileStore.clear().catch(() => {});
+    await vault.clear().catch(() => {});
+    pageCache.clear();
     state = normalizeState({});
     ui.subjectId = null;
     ui.jobs = [];
     commit();
   },
-  "close-session": () => {
-    if (ui.session && (ui.session.grades.length || ui.session.recall) && !confirm("Leave this session? Progress in it won't be saved.")) return;
-    closeSession();
-  },
-  "sess-next": () => {
-    const s = ui.session;
-    s.step = "test";
-    renderSession();
-  },
-  "sess-show-recall": () => {
-    ui.session.recallShown = true;
-    renderSession();
-  },
-  "sess-reveal": () => {
-    ui.session.revealed = true;
-    renderSession();
-  },
-  "sess-grade": (el) => {
-    const s = ui.session;
-    const g = Number(el.dataset.grade);
-    const item = s.cards[s.idx];
-    s.grades.push({ g, item });
-    if (item.cardId) {
-      const t = s.subject.topics.find((x) => x.id === item.topicId);
-      const card = t && t.cards.find((c) => c.id === item.cardId);
-      if (card) card.lastGrade = g;
-    }
-    s.idx += 1;
-    s.revealed = false;
-    s.answer = "";
-    s.image = null;
-    s.feedback = null;
-    s.aiError = "";
-    if (s.idx >= s.cards.length) s.step = s.topic ? "rate" : "summary";
-    renderSession();
-  },
-  "sess-skip-test": () => {
-    const s = ui.session;
-    s.step = s.topic ? "rate" : "summary";
-    renderSession();
-  },
-  "sess-check": () => checkAnswer(),
-  "sess-cancel-check": () => {
-    const s = ui.session;
-    if (s && s.checking) {
-      s.checking.abort();
-      s.checking = null;
-      renderSession();
-    }
-  },
-  "sess-remove-image": () => {
-    ui.session.image = null;
-    renderSession();
-  },
-  "sess-finish": (el) => finishTopicSession(Number(el.dataset.grade)),
-  "sess-finish-practice": () => finishPractice(),
 };
 
 const forms = {
@@ -1742,6 +1696,10 @@ const forms = {
     const s = subjectById(form.dataset.id);
     s.name = String(fd.get("name")).trim() || s.name;
     s.examDate = fd.get("examDate") || s.examDate;
+    const minutes = Math.max(0, Math.round(Number(fd.get("examMinutes")) || 0));
+    const marks = Math.max(0, Math.round(Number(fd.get("examMarks")) || 0));
+    s.examFormat = minutes || marks ? { minutes: minutes || null, marks: marks || null } : null;
+    if (PRIOR_FACTOR[fd.get("priorKnowledge")] != null) s.priorKnowledge = fd.get("priorKnowledge");
     commit();
     toast("Saved. Your plan has been recalculated.");
   },
@@ -1777,6 +1735,12 @@ const forms = {
     }
   },
   import: (form) => handleImport(form),
+  "ai-limit": (form, fd) => {
+    const n = Number(fd.get("limit"));
+    state.settings.aiMonthlyLimit = Number.isFinite(n) ? Math.max(0, Math.min(1000, Math.round(n * 100) / 100)) : 5;
+    commit();
+    toast(state.settings.aiMonthlyLimit ? `AI spending limit set to US$${state.settings.aiMonthlyLimit.toFixed(2)} a month.` : "AI is paused: the spending limit is 0.");
+  },
   "edit-topic": (form) => saveTopic(form),
   settings: (form, fd) => {
     const S = state.settings;
@@ -1807,6 +1771,7 @@ const changes = {
     const q = m && m.questions.find((x) => x.id === el.dataset.id);
     if (!q) return;
     q.topicId = el.value || null;
+    q.pinned = true; // a link you set by hand is kept when the syllabus changes
     commit();
   },
   "pick-topic": (el) => {
@@ -1816,6 +1781,31 @@ const changes = {
     if (el.checked) ids.add(el.dataset.id);
     else ids.delete(el.dataset.id);
     setSelection(s, ids);
+  },
+  "pick-sub": (el) => {
+    const s = subjectById(el.dataset.subject);
+    const t = s && s.topics.find((x) => x.id === el.dataset.topic);
+    if (!t) return;
+    const name = t.subtopics[Number(el.dataset.index)];
+    const focus = new Set(subFocus(t));
+    if (el.checked) focus.add(name);
+    else focus.delete(name);
+    ui.openTopics.add(t.id);
+    const ids = selectedIds(s);
+    if (focus.size) {
+      state.subSelection[t.id] = [...focus];
+      ids.add(t.id); // focusing on a subtopic selects its topic
+    } else delete state.subSelection[t.id];
+    state.selection[s.id] = [...ids];
+    persist();
+    render();
+  },
+  "subject-type": (el) => {
+    const s = subjectById(el.dataset.id);
+    if (!s) return;
+    if (el.value === "auto") s.profile = s.profile && s.profile.source === "ai" ? s.profile : null;
+    else s.profile = { type: el.value, source: "user", reason: "You chose this method." };
+    commit();
   },
   "pick-chapter": (el) => {
     const s = subjectById(el.dataset.subject);
@@ -1896,6 +1886,11 @@ document.addEventListener("input", (e) => {
 document.addEventListener(
   "toggle",
   (e) => {
+    if (e.target.matches && e.target.matches("details.topic-more")) {
+      const id = e.target.dataset.topic;
+      if (e.target.open) ui.openTopics.add(id);
+      else ui.openTopics.delete(id);
+    }
     if (e.target.matches && e.target.matches("details.source") && e.target.open) loadSource(e.target);
   },
   true
@@ -1946,9 +1941,7 @@ sessionEl.addEventListener("cancel", (e) => {
 sessionEl.addEventListener("close", () => {
   // The close event arrives asynchronously: ignore it if a new session has opened since.
   if (sessionEl.open) return;
-  clearInterval(startSession.timer);
-  if (ui.session && ui.session.checking) ui.session.checking.abort();
-  ui.session = null;
+  closeSession();
 });
 
 window.addEventListener("hashchange", () => {
@@ -1962,13 +1955,3 @@ window.addEventListener("hashchange", () => {
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && plan && plan.today !== todayStr()) render();
 });
-
-/* ---------- Boot ---------- */
-
-(function boot() {
-  const ls = state.lastSeen;
-  if (ls && ls.date < todayStr() && ls.pending > 0) ui.missed = { count: ls.pending, date: ls.date };
-  const v = location.hash.slice(1);
-  ui.view = VIEWS.includes(v) ? v : "today";
-  render();
-})();

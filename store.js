@@ -7,7 +7,7 @@
 
 const STORE_KEY = "realmState";
 const LEGACY_KEY = "examTrackerData"; // v1 data: [{ id, name, examDate, topics: [{ id, title, nextReview, interval }] }]
-const STATE_VERSION = 2;
+const STATE_VERSION = 3; // v3: learning objectives, LEARN/PRACTISE/MASTER stages, subject profiles, mock exams
 
 const DEFAULT_SETTINGS = {
   weekdayMinutes: [60, 120, 120, 120, 120, 120, 90], // Sun..Sat, 0 = rest day
@@ -17,6 +17,7 @@ const DEFAULT_SETTINGS = {
   finalRevisionDays: 3,
   blockedDates: [],
   playIntro: true,
+  aiMonthlyLimit: 5, // US$ per calendar month; 0 = no AI requests at all
 };
 
 /* ---------- Dates (always local YYYY-MM-DD strings) ---------- */
@@ -41,7 +42,17 @@ const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
 /* ---------- Factories ---------- */
 
 function makeSubject(name, examDate) {
-  return { id: uid(), name, examDate, createdOn: todayStr(), chapters: [], topics: [] };
+  return {
+    id: uid(),
+    name,
+    examDate,
+    createdOn: todayStr(),
+    chapters: [],
+    topics: [],
+    profile: null, // { type, source: "auto" | "ai" | "user", reason } — see methods.js
+    priorKnowledge: "none", // none | some | good: shortens LEARN time estimates
+    examFormat: null, // { minutes, marks } set by the student or learned from past papers
+  };
 }
 
 function makeChapter(title) {
@@ -64,6 +75,17 @@ function makeTopic(fields = {}) {
     srs: { ease: 2.5, interval: 0, reps: 0, lapses: 0, due: null, last: null },
     history: [], // [{ date, grade }]
     ai: [], // AI-checked answers: [{ date, result, score, gaps: [concept], q }]
+    // ---- v3: learning system (see learning.js) ----
+    objectives: [], // [{ id, text, kind: theory|application|problem|exam, origin, evidence: [{ d, s, m, st }] }]
+    stage: "learn", // learn -> practise -> master
+    stageLog: [], // [{ date, from, to }]
+    masteredOn: null,
+    spent: { learn: 0, practise: 0, master: 0 }, // actual minutes studied per stage
+    relevance: "core", // core | supporting | supplementary (from document analysis)
+    summary: "",
+    definitions: [], // [{ term, definition }]
+    formulas: [], // [{ formula, meaning }]
+    examples: [],
     ...fields,
   };
 }
@@ -102,16 +124,24 @@ function normalizeState(raw) {
   return {
     version: STATE_VERSION,
     settings: { ...DEFAULT_SETTINGS, ...(s.settings || {}) },
-    subjects: (s.subjects || []).map((subj) => ({
-      createdOn: todayStr(),
-      chapters: [],
-      ...subj,
-      topics: (subj.topics || []).map((t) => makeTopic({ ...t, srs: { ...makeTopic().srs, ...(t.srs || {}) } })),
-    })),
+    subjects: (s.subjects || []).map((subj) => {
+      const subject = { createdOn: todayStr(), chapters: [], profile: null, priorKnowledge: "none", examFormat: null, ...subj };
+      // Topics saved before v3 have no objectives or stage: ensureLearning() (learning.js)
+      // derives them from the topic's own content and its review history, so progress carries over.
+      subject.topics = (subj.topics || []).map((t) => {
+        const topic = makeTopic({ ...t, srs: { ...makeTopic().srs, ...(t.srs || {}) }, spent: { learn: 0, practise: 0, master: 0, ...(t.spent || {}) } });
+        if (typeof ensureLearning === "function") ensureLearning(topic, subject);
+        return topic;
+      });
+      return subject;
+    }),
     materials: s.materials || [],
     selection: s.selection && typeof s.selection === "object" ? s.selection : {}, // subjectId -> [topicId] picked for practice
-    log: s.log || [], // [{ date, key, type, subjectId, topicId, minutes, grade }]
+    subSelection: s.subSelection && typeof s.subSelection === "object" ? s.subSelection : {}, // topicId -> [subtopic] focus within a picked topic
+    mocks: s.mocks || [], // summaries; full papers and answers live in the vault (IndexedDB)
+    log: s.log || [], // [{ date, key, type, subjectId, topicId, minutes, actual, grade }]
     lastSeen: s.lastSeen || null,
+    migratedFrom: s.version && s.version < STATE_VERSION ? s.version : s.migratedFrom || null,
   };
 }
 
@@ -135,21 +165,60 @@ function saveState(state) {
   localStorage.setItem(STORE_KEY, JSON.stringify(state));
 }
 
-/* ---------- IndexedDB: uploaded files + extracted page text ---------- */
+/* ---------- IndexedDB ----------
+ *   files: uploaded files + extracted page text, by material id
+ *   vault: larger learning records that would crowd localStorage
+ *          (attempt history, missed questions, mock exams, AI cache), by key */
+
+function openRealmDb() {
+  if (!openRealmDb.db) {
+    openRealmDb.db = new Promise((resolve, reject) => {
+      const req = indexedDB.open("realm", 2);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains("files")) db.createObjectStore("files", { keyPath: "id" });
+        if (!db.objectStoreNames.contains("vault")) db.createObjectStore("vault", { keyPath: "key" });
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+      req.onblocked = () => reject(new Error("Close other Realm tabs so the database can be upgraded."));
+    });
+  }
+  return openRealmDb.db;
+}
+
+function idbRun(storeName, mode, fn) {
+  return openRealmDb().then(
+    (db) =>
+      new Promise((resolve, reject) => {
+        const tx = db.transaction(storeName, mode);
+        const req = fn(tx.objectStore(storeName));
+        tx.oncomplete = () => resolve(req && req.result);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+      })
+  );
+}
+
+const vault = {
+  async get(key) {
+    const rec = await idbRun("vault", "readonly", (s) => s.get(key));
+    return rec ? rec.value : undefined;
+  },
+  set(key, value) { return idbRun("vault", "readwrite", (s) => s.put({ key, value })); },
+  del(key) { return idbRun("vault", "readwrite", (s) => s.delete(key)); },
+  async all(prefix = "") {
+    const range = prefix ? IDBKeyRange.bound(prefix, prefix + "\uffff") : undefined;
+    return (await idbRun("vault", "readonly", (s) => s.getAll(range))) || [];
+  },
+  async delPrefix(prefix) {
+    for (const rec of await this.all(prefix)) await this.del(rec.key);
+  },
+  clear() { return idbRun("vault", "readwrite", (s) => s.clear()); },
+};
 
 const fileStore = {
-  _db: null,
-  open() {
-    if (!this._db) {
-      this._db = new Promise((resolve, reject) => {
-        const req = indexedDB.open("realm", 1);
-        req.onupgradeneeded = () => req.result.createObjectStore("files", { keyPath: "id" });
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-      });
-    }
-    return this._db;
-  },
+  open: openRealmDb,
   async run(mode, fn) {
     const db = await this.open();
     return new Promise((resolve, reject) => {

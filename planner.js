@@ -8,20 +8,29 @@
  * into a learning phase and a final revision phase:
  *
  *   today ── learning: first study of every new topic, spread evenly ──┐
- *            + spaced reviews of studied topics + weekly mixed practice │
+ *            + each topic's next stage sessions + weekly mixed practice │
  *   learnBy ┘                                                           │
- *   final revision: one last review of every topic + a practice exam ───┘ exam
+ *   final revision: one last review of every topic + a mock exam ───────┘ exam
+ *
+ * Every topic moves through LEARN → PRACTISE → MASTER (learning.js). Its chain
+ * of future sessions follows its current stage: the LEARN sessions it still
+ * needs, then PRACTISE sessions, then spaced MASTER reviews. How many sessions
+ * a stage needs and how long they are comes from estimate.js, so the plan
+ * changes as soon as assessments show the topic is understood or not.
  *
  * Each task has a preferred date and an allowed window [earliest, latest];
  * tasks are placed on the nearest day in the window that still has free
  * minutes (per-weekday availability from Settings), most urgent first.
  */
 
-const TASK_ORDER = { review: 0, learn: 1, final: 2, practice: 3, mock: 4 };
-const TASK_LABEL = { learn: "Learn", review: "Review", final: "Final review", practice: "Practice", mock: "Practice exam" };
+const TASK_ORDER = { review: 0, learn: 1, exercise: 2, final: 3, practice: 4, mock: 5 };
+const TASK_LABEL = { learn: "Learn", exercise: "Practise", review: "Review", final: "Final review", practice: "Mixed practice", mock: "Mock exam" };
+// The learning stage each kind of session belongs to.
+const TASK_STAGE = { learn: "learn", exercise: "practise", practice: "practise", review: "master", final: "master", mock: "master" };
 
 const roundTo5 = (n) => Math.max(5, Math.round(n / 5) * 5);
-const learnMinutes = (topic) => roundTo5(topic.estMinutes * [0.8, 1, 1.3][topic.difficulty - 1]);
+const learnMinutes = (topic, subject) => (subject ? sessionMinutes(topic, subject, "learn") : roundTo5(topic.estMinutes * [0.8, 1, 1.3][topic.difficulty - 1]));
+const exerciseMinutes = (topic, subject) => sessionMinutes(topic, subject, "practise");
 const reviewMinutes = (topic) => Math.min(20, Math.max(10, roundTo5(topic.estMinutes * 0.3)));
 const timeToMinutes = (hhmm) => {
   const [h, m] = (hhmm || "17:00").split(":").map(Number);
@@ -51,6 +60,7 @@ function buildPlan(state, examIndex, today = todayStr()) {
   const info = {};
   const warnings = [];
   const doneKeys = new Set(state.log.map((l) => l.key));
+  const pace = personalPace(state).factor;
   const hits = (id) => (examIndex.get(id) || { count: 0 }).count;
   const usedToday = state.log.filter((l) => l.date === today).reduce((sum, l) => sum + (l.minutes || 0), 0);
 
@@ -131,26 +141,33 @@ function buildPlan(state, examIndex, today = todayStr()) {
     if (n < 4) warnings.push(`The ${subj.name} exam is very close: all topics are packed into the remaining ${n} study day${n === 1 ? "" : "s"}.`);
   }
 
-  /* ---- 2. Review chains (first review is real, later ones are projections) ---- */
-  function reviewChain(ctx, topic, firstDue, srs, projected) {
+  /* ---- 2. Session chains per topic (the first is real, later ones are projections) ----
+   * stagePlan = { learn: n, exercise: n }: LEARN and PRACTISE sessions the topic
+   * still needs before it moves on to spaced MASTER reviews. */
+  function reviewChain(ctx, topic, firstDue, srs, projected, stagePlan = { learn: 0, exercise: 0 }) {
     const cutoff = ctx.finalDates.length ? ctx.finalStart : ctx.exam;
     const lastOk = addDays(cutoff, -1);
     const weak = isWeak(topic, hits(topic.id));
     const out = [];
     let due = firstDue;
     let s = srs;
-    for (let guard = 0; due < cutoff && guard < 12; guard++) {
+    let nLearn = stagePlan.learn;
+    let nExercise = stagePlan.exercise;
+    const opts = { pace, hits: hits(topic.id) };
+    for (let guard = 0; due < cutoff && guard < 14; guard++) {
+      const type = nLearn > 0 ? "learn" : nExercise > 0 ? "exercise" : "review";
       const overdue = due < today;
       const date = overdue ? today : due;
-      let latest = addDays(date, Math.max(1, Math.floor(s.interval * 0.3)));
+      let latest = addDays(date, type === "review" ? Math.max(1, Math.floor(s.interval * 0.3)) : 1);
       if (latest > lastOk) latest = lastOk;
       if (latest < date) latest = date;
       out.push({
-        key: `review:${topic.id}:${date}`,
-        type: "review",
+        key: `${type}:${topic.id}:${date}`,
+        type,
+        stage: TASK_STAGE[type],
         subjectId: ctx.subj.id,
         topicId: topic.id,
-        minutes: reviewMinutes(topic),
+        minutes: type === "learn" ? sessionMinutes(topic, ctx.subj, "learn", opts) : type === "exercise" ? sessionMinutes(topic, ctx.subj, "practise", opts) : reviewMinutes(topic),
         preferred: date,
         earliest: date,
         latest,
@@ -160,19 +177,44 @@ function buildPlan(state, examIndex, today = todayStr()) {
         overdue,
         priority: topicPriority(topic, today, ctx.exam, hits(topic.id)),
       });
-      s = nextSrs(s, weak ? GRADE.hard : GRADE.good, date, ctx.exam);
-      due = s.due;
+      if (type === "learn") {
+        nLearn--;
+        due = addDays(date, 1);
+      } else if (type === "exercise") {
+        nExercise--;
+        due = addDays(date, weak ? 1 : 2);
+        if (!nExercise) {
+          s = nextSrs(s, GRADE.good, date, ctx.exam);
+          due = s.due > due ? s.due : due;
+        }
+      } else {
+        s = nextSrs(s, weak ? GRADE.hard : GRADE.good, date, ctx.exam);
+        due = s.due;
+      }
       projected = true;
     }
     return out;
   }
+
+  const stagePlanFor = (t, subj, firstLearnDone = false) => {
+    const opts = { pace, hits: hits(t.id) };
+    if (t.stage === "master") return { learn: 0, exercise: 0 };
+    const learn = t.stage === "learn" ? Math.max(firstLearnDone ? 0 : 1, sessionsLeft(t, subj, "learn", opts)) : 0;
+    return { learn: Math.max(0, learn - (firstLearnDone ? 1 : 0)), exercise: Math.max(1, sessionsLeft(t, subj, "practise", opts)) };
+  };
 
   const projectedReviews = [];
   const dueNow = [];
   for (const ctx of contexts) {
     for (const t of ctx.subj.topics) {
       if (t.status === "new" || !t.srs.due) continue;
-      const chain = reviewChain(ctx, t, t.srs.due, t.srs, false);
+      // Topics still in LEARN or PRACTISE come back within a day or two, not at the SRS interval.
+      let first = t.srs.due;
+      if (t.stage !== "master" && t.srs.last) {
+        const soon = addDays(t.srs.last, t.stage === "learn" ? 1 : 2);
+        if (soon < first) first = soon;
+      }
+      const chain = reviewChain(ctx, t, first, t.srs, false, stagePlanFor(t, ctx.subj));
       if (chain.length) {
         dueNow.push(chain[0]);
         projectedReviews.push(...chain.slice(1));
@@ -198,9 +240,10 @@ function buildPlan(state, examIndex, today = todayStr()) {
       learnTasks.push({
         key: `learn:${t.id}`,
         type: "learn",
+        stage: "learn",
         subjectId: ctx.subj.id,
         topicId: t.id,
-        minutes: learnMinutes(t),
+        minutes: sessionMinutes(t, ctx.subj, "learn", { pace, hits: hits(t.id) }),
         preferred: ctx.learnDates[Math.min(L - 1, Math.floor((i * span) / fresh.length))],
         earliest: today,
         latest: ctx.learnBy,
@@ -217,9 +260,9 @@ function buildPlan(state, examIndex, today = todayStr()) {
     // Deadline to stay on track: two days of slack, never past the end of the learning phase.
     const slack = addDays(task.date > task.preferred ? task.date : task.preferred, 2);
     task.deadline = slack < task.ctx.learnBy ? slack : task.ctx.learnBy;
-    // Project this topic's reviews from its planned learning day.
+    // Project this topic's next sessions (rest of LEARN, PRACTISE, reviews) from its planned learning day.
     const firstSrs = nextSrs(task.topic.srs, GRADE.good, task.date, task.ctx.exam);
-    projectedReviews.push(...reviewChain(task.ctx, task.topic, firstSrs.due, firstSrs, true));
+    projectedReviews.push(...reviewChain(task.ctx, task.topic, firstSrs.due, firstSrs, true, stagePlanFor(task.topic, task.ctx.subj, true)));
     delete task.ctx;
     delete task.topic;
   }
@@ -236,7 +279,7 @@ function buildPlan(state, examIndex, today = todayStr()) {
       // Strongest topics first, weakest closest to the exam.
       finals.forEach((t, j) => {
         extras.push({
-          key: `final:${t.id}`, type: "final", subjectId: subj.id, topicId: t.id, minutes: 10,
+          key: `final:${t.id}`, type: "final", stage: "master", subjectId: subj.id, topicId: t.id, minutes: 10,
           preferred: ctx.finalDates[Math.floor((j * F) / finals.length)],
           earliest: ctx.finalStart, latest: ctx.lastStudy, deadline: ctx.lastStudy, hardEnd: ctx.exam,
         });
@@ -244,7 +287,7 @@ function buildPlan(state, examIndex, today = todayStr()) {
       if (!doneKeys.has(`mock:${subj.id}`)) {
         const hasPastPapers = state.materials.some((m) => m.subjectId === subj.id && m.kind === "exam" && m.questions && m.questions.length);
         extras.push({
-          key: `mock:${subj.id}`, type: "mock", subjectId: subj.id, minutes: hasPastPapers ? 90 : 60,
+          key: `mock:${subj.id}`, type: "mock", stage: "master", subjectId: subj.id, minutes: (subj.examFormat && subj.examFormat.minutes) || examStyleOf(subj, state).minutes || (hasPastPapers ? 90 : 60),
           preferred: ctx.finalDates[Math.floor((F - 1) / 2)],
           earliest: ctx.finalStart, latest: ctx.lastStudy, deadline: ctx.lastStudy, hardEnd: ctx.exam,
         });
@@ -255,13 +298,14 @@ function buildPlan(state, examIndex, today = todayStr()) {
         const target = addDays(subj.createdOn, 7 * k - 1);
         if (target > ctx.learnBy) break;
         if (target < today) continue;
-        const doneThisWeek = state.log.some((l) => l.type === "practice" && l.subjectId === subj.id && daysBetween(l.date, target) >= 0 && daysBetween(l.date, target) < 7);
+        // A practice on hand-picked topics doesn't replace the weekly mixed practice of the whole subject.
+        const doneThisWeek = state.log.some((l) => l.type === "practice" && !l.custom && !String(l.key).startsWith("custom:") && l.subjectId === subj.id && daysBetween(l.date, target) >= 0 && daysBetween(l.date, target) < 7);
         if (doneThisWeek) continue;
         const first = ctx.learnDates.find((d) => d >= target);
         if (!first) break;
         const latest = addDays(first, 2) < ctx.learnBy ? addDays(first, 2) : ctx.learnBy;
         extras.push({
-          key: `practice:${subj.id}:${target}`, type: "practice", subjectId: subj.id, minutes: 30,
+          key: `practice:${subj.id}:${target}`, type: "practice", stage: "practise", subjectId: subj.id, minutes: 30,
           preferred: first, earliest: first, latest, deadline: latest, hardEnd: ctx.exam,
         });
       }

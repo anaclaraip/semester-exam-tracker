@@ -1,0 +1,12 @@
+# Test output (tests/serve.py)
+tests/results/
+
+# Secrets: the API key lives only in the browser, never in files
+.env
+.env.*
+
+# OS / tooling clutter
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc

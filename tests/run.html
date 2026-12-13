@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>realm tests</title>
+  <style>
+    body { font: 14px/1.5 system-ui, sans-serif; margin: 1.5rem; color: #11172b; }
+    #summary { font-size: 1.2rem; font-weight: 700; }
+    .pass { color: #1b40d6; } .fail { color: #b3402a; font-weight: 700; }
+    pre { white-space: pre-wrap; }
+    iframe { width: 1200px; height: 900px; border: 1px solid #ccc; margin-top: 1rem; }
+  </style>
+</head>
+<body>
+  <p id="summary">Running…</p>
+  <pre id="out"></pre>
+  <iframe id="app" title="Realm under test"></iframe>
+  <script src="harness.js"></script>
+  <script src="stub-ai.js"></script>
+  <script src="unit.js"></script>
+  <script src="ui.js"></script>
+  <script>runAll([unitSuite, uiSuite]);</script>
+</body>
+</html>
