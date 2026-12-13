@@ -62,11 +62,43 @@ function topicPriority(topic, date, examDate, examHits = 0) {
   const overdue = topic.srs.due ? Math.max(0, daysBetween(topic.srs.due, date)) : 0;
   const forgetting = topic.status === "new" ? 1 : 1 - retention(topic, date);
   const daysLeft = Math.max(1, daysBetween(date, examDate));
-  return overdue * 1.5 + forgetting * 6 + (topic.difficulty - 1) * 2 + topic.srs.lapses * 1.5 + examHits * 1.2 + 20 / daysLeft;
+  const gap = knowledgeGap(topic) ? 4 : 0;
+  return overdue * 1.5 + forgetting * 6 + (topic.difficulty - 1) * 2 + topic.srs.lapses * 1.5 + examHits * 1.2 + gap + 20 / daysLeft;
 }
 
 /* A topic counts as weak when it is hard, often forgotten or exam-heavy:
  * the planner then projects shorter intervals (more reviews) for it. */
 function isWeak(topic, examHits = 0) {
-  return topic.difficulty === 3 || topic.srs.lapses >= 2 || topic.srs.ease < 2.0 || examHits >= 2;
+  return topic.difficulty === 3 || topic.srs.lapses >= 2 || topic.srs.ease < 2.0 || examHits >= 2 || !!knowledgeGap(topic);
+}
+
+/* ---------- Knowledge gaps from AI-checked answers ----------
+ * Each checked answer is logged on its topic as { date, result, score, gaps }.
+ * A topic is flagged when the student keeps struggling with it: two or more
+ * of the last four checked answers weren't fully correct, or the same
+ * misunderstanding came up twice recently. Two correct answers in a row clear
+ * the flag, so a student who has caught up gets no extra repetitions. */
+function knowledgeGap(topic) {
+  const recent = (topic.ai || []).slice(-6);
+  if (!recent.length) return null;
+  const lastTwo = recent.slice(-2);
+  if (lastTwo.length === 2 && lastTwo.every((e) => e.result === "correct")) return null;
+  const misses = recent.slice(-4).filter((e) => e.result !== "correct").length;
+  const seen = new Map();
+  for (const e of recent) for (const g of e.gaps || []) {
+    const k = g.toLowerCase();
+    seen.set(k, { label: g, n: (seen.get(k) ? seen.get(k).n : 0) + 1 });
+  }
+  const repeated = [...seen.values()].filter((x) => x.n >= 2).map((x) => x.label);
+  if (misses < 2 && !repeated.length) return null;
+  const latest = recent[recent.length - 1];
+  return { concepts: repeated.length ? repeated : (latest.gaps || []).slice(0, 2), misses, checked: recent.length };
+}
+
+/* Average score of the last three checks against the three before: > 0 means improving. */
+function aiTrend(topic) {
+  const log = topic.ai || [];
+  if (log.length < 4) return 0;
+  const avg = (xs) => xs.reduce((n, e) => n + e.score, 0) / xs.length;
+  return avg(log.slice(-3)) - avg(log.slice(-6, -3));
 }

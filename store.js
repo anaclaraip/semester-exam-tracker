@@ -63,6 +63,7 @@ function makeTopic(fields = {}) {
     learnedOn: null,
     srs: { ease: 2.5, interval: 0, reps: 0, lapses: 0, due: null, last: null },
     history: [], // [{ date, grade }]
+    ai: [], // AI-checked answers: [{ date, result, score, gaps: [concept], q }]
     ...fields,
   };
 }
@@ -108,6 +109,7 @@ function normalizeState(raw) {
       topics: (subj.topics || []).map((t) => makeTopic({ ...t, srs: { ...makeTopic().srs, ...(t.srs || {}) } })),
     })),
     materials: s.materials || [],
+    selection: s.selection && typeof s.selection === "object" ? s.selection : {}, // subjectId -> [topicId] picked for practice
     log: s.log || [], // [{ date, key, type, subjectId, topicId, minutes, grade }]
     lastSeen: s.lastSeen || null,
   };
